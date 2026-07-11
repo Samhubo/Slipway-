@@ -1,8 +1,10 @@
 import { query, type PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import type { Db, Card } from './db.js';
 import type { Hub } from './hub.js';
-import { workingTreeDiff, isGitRepo } from './git.js';
+import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
 import { WorktreeManager } from './worktrees.js';
+import { CheckpointManager } from './checkpoints.js';
+import { summarizeDiff } from './review.js';
 
 /** Runs one Claude Agent SDK session per card, streaming every SDK message
  *  into the event log and out to connected UIs. Cards in a git repo get an
@@ -14,7 +16,8 @@ export class SessionManager {
     private db: Db,
     private hub: Hub,
     private projectDir: string,
-    private worktrees: WorktreeManager
+    private worktrees: WorktreeManager,
+    private checkpoints: CheckpointManager = new CheckpointManager()
   ) {}
 
   isRunning(cardId: string) {
@@ -57,6 +60,9 @@ export class SessionManager {
         prompt: promptOverride ?? card.prompt,
         options: {
           cwd,
+          // The claude_code preset injects environment context (cwd, platform,
+          // git status) — without it agents guess absolute paths.
+          systemPrompt: { type: 'preset', preset: 'claude_code' },
           permissionMode: card.permission_mode as PermissionMode,
           settingSources: ['user', 'project'],
           abortController: abort,
@@ -72,10 +78,18 @@ export class SessionManager {
 
       let costUsd: number | null = null;
       let failed = false;
+      let turn = 0;
       for await (const message of session) {
         emit('sdk', message);
         if (message.type === 'system' && message.subtype === 'init') {
           this.updateCard(card.id, { session_id: message.session_id });
+        }
+        // After each tool-result round-trip the agent's changes are on disk:
+        // snapshot them so the Timeline can restore to this exact moment.
+        if (message.type === 'user' && card.worktree) {
+          turn += 1;
+          const sha = await this.checkpoints.snapshot(card.worktree, `${card.title} · turn ${turn}`).catch(() => null);
+          if (sha) emit('checkpoint', { sha, label: `turn ${turn}` });
         }
         if (message.type === 'result') {
           costUsd = 'total_cost_usd' in message ? message.total_cost_usd : null;
@@ -83,12 +97,24 @@ export class SessionManager {
         }
       }
 
-      const diff = await workingTreeDiff(cwd);
+      if (card.worktree) {
+        const sha = await this.checkpoints.snapshot(card.worktree, `${card.title} · final`).catch(() => null);
+        if (sha) emit('checkpoint', { sha, label: 'final' });
+      }
+      const diff = card.worktree
+        ? await branchDiff(card.worktree, card.base_branch!)
+        : await workingTreeDiff(cwd);
       emit('diff', { diff });
       this.updateCard(card.id, {
         status: failed ? 'failed' : 'review',
         cost_usd: (this.db.getCard(card.id)?.cost_usd ?? 0) + (costUsd ?? 0),
       });
+
+      if (!failed && diff.trim()) {
+        void summarizeDiff(this.projectDir, card.title, diff).then((summary) => {
+          if (summary) this.updateCard(card.id, { summary });
+        });
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       emit('error', { message });

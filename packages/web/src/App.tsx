@@ -300,6 +300,14 @@ function SessionView({
     return null;
   }, [events]);
 
+  const checkpoints = useMemo(
+    () =>
+      events
+        .filter((e) => e.type === 'checkpoint')
+        .map((e) => ({ ...(JSON.parse(e.payload) as { sha: string; label: string }), at: e.created_at })),
+    [events]
+  );
+
   return (
     <div className="h-full flex flex-col">
       <header className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between gap-4">
@@ -345,8 +353,43 @@ function SessionView({
         {permissions.map((p) => (
           <PermissionBanner key={p.id} req={p} />
         ))}
+        {card.summary && (
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 text-sm whitespace-pre-wrap leading-relaxed">
+            {card.summary}
+          </div>
+        )}
         {diff != null && diff !== '' && <DiffView diff={diff} />}
       </div>
+
+      {checkpoints.length > 0 && (
+        <footer className="border-t border-zinc-800 px-6 py-3">
+          <div className="flex items-center gap-2 overflow-x-auto">
+            <span className="text-xs text-zinc-500 shrink-0">Timeline:</span>
+            {checkpoints.map((cp, i) => (
+              <button
+                key={cp.sha}
+                title={`${cp.label} · ${cp.sha.slice(0, 8)}`}
+                disabled={card.status === 'running'}
+                onClick={() => {
+                  if (window.confirm(`Restore worktree to ${cp.label} (${cp.sha.slice(0, 8)})?`)) {
+                    api(`/api/cards/${card.id}/restore`, {
+                      method: 'POST',
+                      body: JSON.stringify({ sha: cp.sha }),
+                    }).catch((err) => alert(err.message));
+                  }
+                }}
+                className={`shrink-0 text-xs px-2 py-1 rounded-full border font-mono ${
+                  i === checkpoints.length - 1
+                    ? 'border-blue-600 text-blue-400'
+                    : 'border-zinc-700 text-zinc-400 hover:border-zinc-500'
+                } disabled:opacity-40`}
+              >
+                {cp.label}
+              </button>
+            ))}
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

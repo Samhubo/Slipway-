@@ -8,7 +8,8 @@ import { Db } from './db.js';
 import { Hub } from './hub.js';
 import { SessionManager } from './agents.js';
 import { WorktreeManager } from './worktrees.js';
-import { workingTreeDiff, isGitRepo } from './git.js';
+import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
+import { CheckpointManager } from './checkpoints.js';
 
 export interface ServerOptions {
   projectDir: string;
@@ -33,7 +34,8 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
   const hub = new Hub();
   const worktrees = new WorktreeManager(projectDir);
   if (await isGitRepo(projectDir)) worktrees.ensureExcluded();
-  const sessions = new SessionManager(db, hub, projectDir, worktrees);
+  const checkpoints = new CheckpointManager();
+  const sessions = new SessionManager(db, hub, projectDir, worktrees, checkpoints);
 
   const app = Fastify({ logger: false });
   await app.register(fastifyWebsocket);
@@ -85,9 +87,33 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
   app.get<{ Params: { id: string } }>('/api/cards/:id/diff', async (req, reply) => {
     const card = db.getCard(req.params.id);
     if (!card) return reply.code(404).send({ error: 'card not found' });
-    const dir = card.worktree ?? projectDir;
-    return { diff: await workingTreeDiff(dir).catch(() => '') };
+    const diff = card.worktree
+      ? await branchDiff(card.worktree, card.base_branch!).catch(() => '')
+      : await workingTreeDiff(projectDir).catch(() => '');
+    return { diff };
   });
+
+  app.post<{ Params: { id: string }; Body: { sha?: string } }>(
+    '/api/cards/:id/restore',
+    async (req, reply) => {
+      const card = db.getCard(req.params.id);
+      if (!card) return reply.code(404).send({ error: 'card not found' });
+      if (!card.worktree) return reply.code(409).send({ error: 'card has no worktree' });
+      if (sessions.isRunning(card.id)) return reply.code(409).send({ error: 'stop the running session first' });
+      const sha = req.body?.sha;
+      const known = db
+        .listEvents(card.id)
+        .some((e) => e.type === 'checkpoint' && JSON.parse(e.payload).sha === sha);
+      if (!sha || !known) return reply.code(400).send({ error: 'unknown checkpoint sha' });
+      await checkpoints.restore(card.worktree, sha);
+      const diff = await branchDiff(card.worktree, card.base_branch!).catch(() => '');
+      const row = db.addEvent(card.id, 'diff', { diff, restoredTo: sha });
+      hub.broadcast('event', row);
+      const updated = db.updateCard(card.id, { status: 'review' });
+      hub.broadcast('card_update', updated);
+      return { ok: true };
+    }
+  );
 
   app.post<{ Params: { id: string } }>('/api/cards/:id/accept', async (req, reply) => {
     const card = db.getCard(req.params.id);

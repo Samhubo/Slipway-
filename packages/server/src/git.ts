@@ -17,6 +17,19 @@ export async function isGitRepo(cwd: string): Promise<boolean> {
   }
 }
 
+/** Diff of everything a card changed: committed checkpoints plus any
+ *  uncommitted and untracked files, measured against the base branch. */
+export async function branchDiff(cwd: string, baseBranch: string): Promise<string> {
+  let diff = await git(cwd, ['diff', baseBranch]);
+  const untracked = (await git(cwd, ['ls-files', '--others', '--exclude-standard'])).split('\n').filter(Boolean);
+  for (const file of untracked) {
+    diff += await git(cwd, ['diff', '--no-index', '--', '/dev/null', file]).catch(
+      (err: { stdout?: string }) => err.stdout ?? ''
+    );
+  }
+  return diff;
+}
+
 /** Unified diff of all pending changes (staged, unstaged, and untracked files). */
 export async function workingTreeDiff(cwd: string): Promise<string> {
   if (!(await isGitRepo(cwd))) return '';
