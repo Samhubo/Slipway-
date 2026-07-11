@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.slipway/
+*.log
+.DS_Store
+examples/fixture

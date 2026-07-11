@@ -1,0 +1,104 @@
+import Fastify from 'fastify';
+import fastifyWebsocket from '@fastify/websocket';
+import fastifyStatic from '@fastify/static';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { Db } from './db.js';
+import { Hub } from './hub.js';
+import { SessionManager } from './agents.js';
+import { workingTreeDiff } from './git.js';
+
+export interface ServerOptions {
+  projectDir: string;
+  port?: number;
+  host?: string;
+}
+
+function webDistDir(): string | null {
+  try {
+    const require = createRequire(import.meta.url);
+    const pkg = require.resolve('@slipway/web/package.json');
+    const dist = join(dirname(pkg), 'dist');
+    return existsSync(dist) ? dist : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function startServer(opts: ServerOptions): Promise<{ url: string; close: () => Promise<void> }> {
+  const { projectDir, port = 4177, host = '127.0.0.1' } = opts;
+  const db = new Db(projectDir);
+  const hub = new Hub();
+  const sessions = new SessionManager(db, hub, projectDir);
+
+  const app = Fastify({ logger: false });
+  await app.register(fastifyWebsocket);
+
+  const dist = webDistDir();
+  if (dist) {
+    await app.register(fastifyStatic, { root: dist });
+  }
+
+  app.get('/ws', { websocket: true }, (socket) => {
+    hub.addClient(socket);
+  });
+
+  app.get('/api/project', async () => ({ projectDir, name: projectDir.split('/').filter(Boolean).pop() }));
+
+  app.get('/api/cards', async () => db.listCards());
+
+  app.post<{ Body: { title?: string; prompt?: string; permissionMode?: string } }>('/api/cards', async (req, reply) => {
+    const { title, prompt, permissionMode } = req.body ?? {};
+    if (!prompt?.trim()) return reply.code(400).send({ error: 'prompt is required' });
+    const card = db.createCard({
+      title: title?.trim() || prompt.trim().slice(0, 60),
+      prompt: prompt.trim(),
+      permissionMode,
+    });
+    hub.broadcast('card_update', card);
+    return card;
+  });
+
+  app.post<{ Params: { id: string } }>('/api/cards/:id/start', async (req, reply) => {
+    const card = db.getCard(req.params.id);
+    if (!card) return reply.code(404).send({ error: 'card not found' });
+    if (sessions.isRunning(card.id)) return reply.code(409).send({ error: 'already running' });
+    void sessions.start(card);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/cards/:id/stop', async (req, reply) => {
+    if (!db.getCard(req.params.id)) return reply.code(404).send({ error: 'card not found' });
+    sessions.stop(req.params.id);
+    return { ok: true };
+  });
+
+  app.get<{ Params: { id: string } }>('/api/cards/:id/events', async (req, reply) => {
+    if (!db.getCard(req.params.id)) return reply.code(404).send({ error: 'card not found' });
+    return db.listEvents(req.params.id);
+  });
+
+  app.get('/api/diff', async () => ({ diff: await workingTreeDiff(projectDir) }));
+
+  app.get('/api/permissions', async () => hub.listPendingPermissions());
+
+  app.post<{ Params: { id: string }; Body: { behavior?: string; message?: string } }>(
+    '/api/permissions/:id',
+    async (req, reply) => {
+      const { behavior, message } = req.body ?? {};
+      if (behavior !== 'allow' && behavior !== 'deny') {
+        return reply.code(400).send({ error: 'behavior must be allow or deny' });
+      }
+      const ok = hub.resolvePermission(req.params.id, { behavior, message });
+      if (!ok) return reply.code(404).send({ error: 'no such pending permission' });
+      return { ok: true };
+    }
+  );
+
+  await app.listen({ port, host });
+  return {
+    url: `http://${host}:${port}`,
+    close: () => app.close(),
+  };
+}

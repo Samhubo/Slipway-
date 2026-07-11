@@ -1,0 +1,11 @@
+{
+  "name": "slipway-monorepo",
+  "private": true,
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev": "pnpm --parallel -r dev",
+    "test": "pnpm -r test",
+    "start": "node packages/cli/dist/index.js"
+  },
+  "packageManager": "pnpm@11.11.0"
+}
