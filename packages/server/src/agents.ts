@@ -1,17 +1,20 @@
 import { query, type PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import type { Db, Card } from './db.js';
 import type { Hub } from './hub.js';
-import { workingTreeDiff } from './git.js';
+import { workingTreeDiff, isGitRepo } from './git.js';
+import { WorktreeManager } from './worktrees.js';
 
 /** Runs one Claude Agent SDK session per card, streaming every SDK message
- *  into the event log and out to connected UIs. */
+ *  into the event log and out to connected UIs. Cards in a git repo get an
+ *  isolated worktree so any number can run in parallel. */
 export class SessionManager {
   private running = new Map<string, AbortController>();
 
   constructor(
     private db: Db,
     private hub: Hub,
-    private projectDir: string
+    private projectDir: string,
+    private worktrees: WorktreeManager
   ) {}
 
   isRunning(cardId: string) {
@@ -22,11 +25,12 @@ export class SessionManager {
     this.running.get(cardId)?.abort();
   }
 
-  async start(card: Card): Promise<void> {
+  /** promptOverride is used by Send Back: the reviewer's comment continues the
+   *  card's previous session (via resume) inside the same worktree. */
+  async start(card: Card, promptOverride?: string): Promise<void> {
     if (this.running.has(card.id)) throw new Error(`card ${card.id} is already running`);
     const abort = new AbortController();
     this.running.set(card.id, abort);
-    this.updateCard(card.id, { status: 'running' });
 
     const emit = (type: string, payload: unknown) => {
       const row = this.db.addEvent(card.id, type, payload);
@@ -34,13 +38,29 @@ export class SessionManager {
     };
 
     try {
+      let cwd = this.projectDir;
+      if (await isGitRepo(this.projectDir)) {
+        if (!card.worktree) {
+          const wt = await this.worktrees.create(card.id);
+          card = this.updateCard(card.id, {
+            worktree: wt.worktree,
+            branch: wt.branch,
+            base_branch: wt.baseBranch,
+          })!;
+          emit('worktree', { worktree: wt.worktree, branch: wt.branch, base: wt.baseBranch });
+        }
+        cwd = card.worktree!;
+      }
+      this.updateCard(card.id, { status: 'running' });
+
       const session = query({
-        prompt: card.prompt,
+        prompt: promptOverride ?? card.prompt,
         options: {
-          cwd: this.projectDir,
+          cwd,
           permissionMode: card.permission_mode as PermissionMode,
           settingSources: ['user', 'project'],
           abortController: abort,
+          ...(card.session_id ? { resume: card.session_id } : {}),
           canUseTool: async (toolName, input) => {
             emit('permission_wait', { toolName });
             const decision = await this.hub.requestPermission(card.id, toolName, input);
@@ -54,15 +74,21 @@ export class SessionManager {
       let failed = false;
       for await (const message of session) {
         emit('sdk', message);
+        if (message.type === 'system' && message.subtype === 'init') {
+          this.updateCard(card.id, { session_id: message.session_id });
+        }
         if (message.type === 'result') {
           costUsd = 'total_cost_usd' in message ? message.total_cost_usd : null;
           failed = message.subtype !== 'success';
         }
       }
 
-      const diff = await workingTreeDiff(this.projectDir);
+      const diff = await workingTreeDiff(cwd);
       emit('diff', { diff });
-      this.updateCard(card.id, { status: failed ? 'failed' : 'review', cost_usd: costUsd });
+      this.updateCard(card.id, {
+        status: failed ? 'failed' : 'review',
+        cost_usd: (this.db.getCard(card.id)?.cost_usd ?? 0) + (costUsd ?? 0),
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       emit('error', { message });
@@ -75,5 +101,6 @@ export class SessionManager {
   private updateCard(id: string, fields: Partial<Card>) {
     const updated = this.db.updateCard(id, fields);
     if (updated) this.hub.broadcast('card_update', updated);
+    return updated;
   }
 }

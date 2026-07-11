@@ -7,7 +7,8 @@ import { createRequire } from 'node:module';
 import { Db } from './db.js';
 import { Hub } from './hub.js';
 import { SessionManager } from './agents.js';
-import { workingTreeDiff } from './git.js';
+import { WorktreeManager } from './worktrees.js';
+import { workingTreeDiff, isGitRepo } from './git.js';
 
 export interface ServerOptions {
   projectDir: string;
@@ -30,7 +31,9 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
   const { projectDir, port = 4177, host = '127.0.0.1' } = opts;
   const db = new Db(projectDir);
   const hub = new Hub();
-  const sessions = new SessionManager(db, hub, projectDir);
+  const worktrees = new WorktreeManager(projectDir);
+  if (await isGitRepo(projectDir)) worktrees.ensureExcluded();
+  const sessions = new SessionManager(db, hub, projectDir, worktrees);
 
   const app = Fastify({ logger: false });
   await app.register(fastifyWebsocket);
@@ -79,7 +82,56 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
     return db.listEvents(req.params.id);
   });
 
-  app.get('/api/diff', async () => ({ diff: await workingTreeDiff(projectDir) }));
+  app.get<{ Params: { id: string } }>('/api/cards/:id/diff', async (req, reply) => {
+    const card = db.getCard(req.params.id);
+    if (!card) return reply.code(404).send({ error: 'card not found' });
+    const dir = card.worktree ?? projectDir;
+    return { diff: await workingTreeDiff(dir).catch(() => '') };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/cards/:id/accept', async (req, reply) => {
+    const card = db.getCard(req.params.id);
+    if (!card) return reply.code(404).send({ error: 'card not found' });
+    if (card.status !== 'review') return reply.code(409).send({ error: `card is ${card.status}, not review` });
+    try {
+      await worktrees.accept(card);
+    } catch (err) {
+      return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+    const updated = db.updateCard(card.id, { status: 'done', worktree: null, branch: null });
+    hub.broadcast('card_update', updated);
+    return updated;
+  });
+
+  app.post<{ Params: { id: string }; Body: { comment?: string } }>(
+    '/api/cards/:id/sendback',
+    async (req, reply) => {
+      const card = db.getCard(req.params.id);
+      if (!card) return reply.code(404).send({ error: 'card not found' });
+      if (card.status !== 'review' && card.status !== 'failed') {
+        return reply.code(409).send({ error: `card is ${card.status}` });
+      }
+      const comment = req.body?.comment?.trim();
+      if (!comment) return reply.code(400).send({ error: 'comment is required' });
+      void sessions.start(card, `Reviewer feedback on your previous changes:\n\n${comment}`);
+      return { ok: true };
+    }
+  );
+
+  app.post<{ Params: { id: string } }>('/api/cards/:id/discard', async (req, reply) => {
+    const card = db.getCard(req.params.id);
+    if (!card) return reply.code(404).send({ error: 'card not found' });
+    if (sessions.isRunning(card.id)) sessions.stop(card.id);
+    await worktrees.remove(card);
+    const updated = db.updateCard(card.id, {
+      status: 'backlog',
+      worktree: null,
+      branch: null,
+      session_id: null,
+    });
+    hub.broadcast('card_update', updated);
+    return updated;
+  });
 
   app.get('/api/permissions', async () => hub.listPendingPermissions());
 

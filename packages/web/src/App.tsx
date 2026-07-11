@@ -116,11 +116,10 @@ export default function App() {
             card={selected}
             events={events[selected.id] ?? []}
             permissions={permissions.filter((p) => p.cardId === selected.id)}
+            onBack={() => setSelectedId(null)}
           />
         ) : (
-          <div className="h-full flex items-center justify-center text-zinc-600">
-            Select or create a card to begin
-          </div>
+          <Board cards={cards} onSelect={selectCard} />
         )}
       </main>
     </div>
@@ -169,14 +168,125 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
   );
 }
 
+const COLUMNS: { title: string; statuses: CardStatus[] }[] = [
+  { title: 'Backlog', statuses: ['backlog', 'failed'] },
+  { title: 'Running', statuses: ['running'] },
+  { title: 'Review', statuses: ['review'] },
+  { title: 'Done', statuses: ['done'] },
+];
+
+function Board({ cards, onSelect }: { cards: Card[]; onSelect: (id: string) => void }) {
+  return (
+    <div className="h-full grid grid-cols-4 gap-3 p-4 overflow-y-auto">
+      {COLUMNS.map((col) => (
+        <div
+          key={col.title}
+          className={`rounded-xl bg-zinc-900/50 border border-zinc-800 flex flex-col min-h-0 ${
+            col.title === 'Running' ? 'data-[drop=true]:ring-2 ring-blue-600' : ''
+          }`}
+          onDragOver={(e) => {
+            if (col.title === 'Running') e.preventDefault();
+          }}
+          onDrop={(e) => {
+            if (col.title !== 'Running') return;
+            const id = e.dataTransfer.getData('text/slipway-card');
+            if (id) api(`/api/cards/${id}/start`, { method: 'POST' }).catch((err) => alert(err.message));
+          }}
+        >
+          <h3 className="px-3 py-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">
+            {col.title}
+            {col.title === 'Running' && (
+              <span className="normal-case font-normal tracking-normal"> — drop a card to dispatch</span>
+            )}
+          </h3>
+          <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-2">
+            {cards
+              .filter((c) => col.statuses.includes(c.status))
+              .map((card) => (
+                <BoardCard key={card.id} card={card} onSelect={onSelect} />
+              ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => void }) {
+  const draggable = card.status === 'backlog' || card.status === 'failed';
+  return (
+    <div
+      draggable={draggable}
+      onDragStart={(e) => e.dataTransfer.setData('text/slipway-card', card.id)}
+      onClick={() => onSelect(card.id)}
+      className={`rounded-lg bg-zinc-900 border border-zinc-800 p-3 cursor-pointer hover:border-zinc-600 ${
+        draggable ? 'cursor-grab' : ''
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <span className="text-sm leading-snug">{card.title}</span>
+        <span className={`text-[10px] px-1.5 py-0.5 rounded-full shrink-0 ${STATUS_STYLES[card.status]}`}>
+          {card.status}
+        </span>
+      </div>
+      {card.cost_usd != null && (
+        <div className="text-[10px] text-zinc-500 mt-1">${card.cost_usd.toFixed(4)}</div>
+      )}
+      {card.status === 'review' && (
+        <div className="flex gap-1.5 mt-2" onClick={(e) => e.stopPropagation()}>
+          <ReviewActions card={card} compact />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReviewActions({ card, compact }: { card: Card; compact?: boolean }) {
+  const size = compact ? 'px-2 py-1 text-xs' : 'px-3 py-1.5 text-sm';
+  const act = (path: string, body?: unknown) =>
+    api(`/api/cards/${card.id}/${path}`, {
+      method: 'POST',
+      body: body ? JSON.stringify(body) : undefined,
+    }).catch((err) => alert(err.message));
+  return (
+    <>
+      <button
+        onClick={() => act('accept')}
+        className={`rounded-lg bg-emerald-600 hover:bg-emerald-500 font-medium ${size}`}
+      >
+        Accept
+      </button>
+      <button
+        onClick={() => {
+          const comment = window.prompt('What should the agent change?');
+          if (comment?.trim()) act('sendback', { comment });
+        }}
+        className={`rounded-lg bg-amber-600 hover:bg-amber-500 font-medium ${size}`}
+      >
+        Send back
+      </button>
+      <button
+        onClick={() => {
+          if (window.confirm('Discard all changes from this card?')) act('discard');
+        }}
+        className={`rounded-lg bg-zinc-700 hover:bg-zinc-600 font-medium ${size}`}
+      >
+        Discard
+      </button>
+    </>
+  );
+}
+
 function SessionView({
   card,
   events,
   permissions,
+  onBack,
 }: {
   card: Card;
   events: EventRow[];
   permissions: PermissionRequest[];
+  onBack: () => void;
 }) {
   const feedRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -193,11 +303,17 @@ function SessionView({
   return (
     <div className="h-full flex flex-col">
       <header className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <h2 className="font-semibold truncate">{card.title}</h2>
-          <p className="text-xs text-zinc-500 truncate">{card.prompt}</p>
+        <div className="min-w-0 flex items-center gap-3">
+          <button onClick={onBack} className="text-zinc-500 hover:text-zinc-200 text-sm shrink-0">
+            ← Board
+          </button>
+          <div className="min-w-0">
+            <h2 className="font-semibold truncate">{card.title}</h2>
+            <p className="text-xs text-zinc-500 truncate">{card.prompt}</p>
+          </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {card.status === 'review' && <ReviewActions card={card} />}
           {card.cost_usd != null && (
             <span className="text-xs text-zinc-500">${card.cost_usd.toFixed(4)}</span>
           )}

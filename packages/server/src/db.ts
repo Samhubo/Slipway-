@@ -16,6 +16,7 @@ export interface Card {
   base_branch: string | null;
   summary: string | null;
   cost_usd: number | null;
+  session_id: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -60,6 +61,11 @@ export class Db {
       );
       CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id, id);
     `);
+    try {
+      this.db.exec('ALTER TABLE cards ADD COLUMN session_id TEXT');
+    } catch {
+      // column already exists
+    }
   }
 
   createCard(input: { title: string; prompt: string; permissionMode?: string }): Card {
@@ -75,6 +81,7 @@ export class Db {
       base_branch: null,
       summary: null,
       cost_usd: null,
+      session_id: null,
       created_at: now,
       updated_at: now,
     };
@@ -96,7 +103,7 @@ export class Db {
   }
 
   updateCard(id: string, fields: Partial<Card>): Card | undefined {
-    const allowed = ['status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd', 'prompt', 'title'];
+    const allowed = ['status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd', 'prompt', 'title', 'session_id'];
     const keys = Object.keys(fields).filter((k) => allowed.includes(k));
     if (keys.length === 0) return this.getCard(id);
     const sets = keys.map((k) => `${k} = @${k}`).join(', ');
