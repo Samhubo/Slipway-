@@ -393,6 +393,8 @@ function UsageBar({ label, percent, resetsAt }: { label: string; percent: number
 
 function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged: () => void }) {
   const [pending, setPending] = useState<{ name: string; command: string } | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [newName, setNewName] = useState('');
 
   // While a login is pending, poll fast so the panel flips as soon as the
   // user finishes the OAuth dance in the terminal.
@@ -406,14 +408,16 @@ function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged
   }, [accounts, pending]);
 
   const addAccount = async () => {
-    const name = window.prompt('Name for the new Claude account (e.g. "work", "alt"):');
-    if (!name?.trim()) return;
+    const name = newName.trim();
+    if (!name) return;
     try {
       const created = await api<{ name: string; command: string }>('/api/accounts', {
         method: 'POST',
-        body: JSON.stringify({ name: name.trim() }),
+        body: JSON.stringify({ name }),
       });
       setPending(created);
+      setAdding(false);
+      setNewName('');
       api(`/api/accounts/${created.name}/terminal`, { method: 'POST' }).catch(() => {});
     } catch (err) {
       alert((err as Error).message);
@@ -425,8 +429,29 @@ function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged
     <div className="px-4 py-3 border-t border-zinc-800 space-y-3 max-h-72 overflow-y-auto">
       <div className="flex items-center justify-between">
         <p className="text-[10px] uppercase tracking-wide text-zinc-500">Claude accounts</p>
-        <button onClick={addAccount} className="text-[11px] text-blue-400 hover:text-blue-300">＋ add</button>
+        <button onClick={() => setAdding(!adding)} className="text-[11px] text-blue-400 hover:text-blue-300">
+          {adding ? 'cancel' : '＋ add'}
+        </button>
       </div>
+      {adding && (
+        <div className="flex gap-1.5">
+          <input
+            autoFocus
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && addAccount()}
+            placeholder="name, e.g. work"
+            className="flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-2 py-1 text-xs placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+          />
+          <button
+            onClick={addAccount}
+            disabled={!newName.trim()}
+            className="rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 px-2.5 text-xs font-medium"
+          >
+            Log in
+          </button>
+        </div>
+      )}
       {accounts.map((account) => {
         const limits = account.usage?.limits ?? [];
         // With several accounts, keep it compact: session + overall weekly.
@@ -551,7 +576,7 @@ function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => v
       </div>
       {card.status === 'review' && (
         <div className="flex gap-1.5 mt-2" onClick={(e) => e.stopPropagation()}>
-          <ReviewActions card={card} compact />
+          <ReviewActions card={card} compact onSendBack={() => onSelect(card.id)} />
         </div>
       )}
     </div>
@@ -585,7 +610,15 @@ function DeleteButton({ card, compact }: { card: Card; compact?: boolean }) {
   );
 }
 
-function ReviewActions({ card, compact }: { card: Card; compact?: boolean }) {
+function ReviewActions({
+  card,
+  compact,
+  onSendBack,
+}: {
+  card: Card;
+  compact?: boolean;
+  onSendBack?: () => void;
+}) {
   const size = compact ? 'px-2 py-1 text-xs' : 'px-3 py-1.5 text-sm';
   const act = (path: string, body?: unknown) =>
     api(`/api/cards/${card.id}/${path}`, {
@@ -600,15 +633,15 @@ function ReviewActions({ card, compact }: { card: Card; compact?: boolean }) {
       >
         Accept
       </button>
-      <button
-        onClick={() => {
-          const comment = window.prompt('What should the agent change?');
-          if (comment?.trim()) act('sendback', { comment });
-        }}
-        className={`rounded-lg bg-amber-600 hover:bg-amber-500 font-medium ${size}`}
-      >
-        Send back
-      </button>
+      {onSendBack && (
+        <button
+          onClick={onSendBack}
+          title="Open the card and reply to the agent"
+          className={`rounded-lg bg-amber-600 hover:bg-amber-500 font-medium ${size}`}
+        >
+          Send back
+        </button>
+      )}
       <button
         onClick={() => {
           if (window.confirm('Discard all changes from this card?')) act('discard');
