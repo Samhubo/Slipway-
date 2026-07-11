@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Card, CardStatus, EventRow, PermissionRequest, UsageData, WsMessage } from './types';
+import type { Card, CardStatus, EventRow, ModelOption, PermissionRequest, UsageData, WsMessage } from './types';
 
 const MODES = [
   { value: 'bypassPermissions', label: 'Auto (no prompts)' },
@@ -7,20 +7,7 @@ const MODES = [
   { value: 'default', label: 'Ask everything' },
   { value: 'plan', label: 'Plan only' },
 ];
-const MODELS = [
-  { value: '', label: 'Default model' },
-  { value: 'fable', label: 'Fable 5' },
-  { value: 'opus', label: 'Opus' },
-  { value: 'sonnet', label: 'Sonnet' },
-  { value: 'haiku', label: 'Haiku' },
-];
-const EFFORTS = [
-  { value: '', label: 'Default effort' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'max', label: 'Max' },
-];
+const ALL_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 function fmtDur(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -81,6 +68,7 @@ export default function App() {
   const [projectName, setProjectName] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
+  const [models, setModels] = useState<ModelOption[]>([]);
 
   const statusRef = useRef<Record<string, CardStatus>>({});
 
@@ -94,6 +82,7 @@ export default function App() {
     });
     api<Card[]>('/api/cards').then(setCards);
     api<PermissionRequest[]>('/api/permissions').then(setPermissions);
+    api<ModelOption[]>('/api/models').then(setModels).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -133,6 +122,10 @@ export default function App() {
           }));
         } else if (msg.type === 'permission_resolved') {
           setPermissions((prev) => prev.filter((p) => p.id !== msg.data.id));
+        } else if (msg.type === 'card_removed') {
+          setCards((prev) => prev.filter((c) => c.id !== msg.data.id));
+          setPermissions((prev) => prev.filter((p) => p.cardId !== msg.data.id));
+          setSelectedId((sel) => (sel === msg.data.id ? null : sel));
         }
       };
       ws.onclose = () => {
@@ -188,7 +181,7 @@ export default function App() {
             </div>
           )}
         </header>
-        <NewCardForm onCreated={(card) => selectCard(card.id)} />
+        <NewCardForm models={models} onCreated={(card) => selectCard(card.id)} />
         <div className="flex-1 overflow-y-auto px-2 pb-4 space-y-1">
           {cards.map((card) => (
             <button
@@ -234,13 +227,20 @@ export default function App() {
 const SELECT_CLS =
   'flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-1.5 py-1 text-xs text-zinc-300 focus:outline-none';
 
-function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
+function NewCardForm({ models, onCreated }: { models: ModelOption[]; onCreated: (card: Card) => void }) {
   const [prompt, setPrompt] = useState('');
   const [mode, setMode] = useState('bypassPermissions');
   const [model, setModel] = useState('');
+  const [customModel, setCustomModel] = useState('');
   const [effort, setEffort] = useState('');
   const [refine, setRefine] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const selectedInfo = models.find((m) => m.value === model);
+  // Unknown (custom/default) models keep the full effort list; known models
+  // get exactly what they support.
+  const effortLevels = model === 'custom' || !selectedInfo ? ALL_EFFORTS : selectedInfo.effortLevels;
+  const effortDisabled = effortLevels === null;
 
   const submit = async () => {
     if (!prompt.trim() || busy) return;
@@ -248,7 +248,13 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
     try {
       const card = await api<Card>('/api/cards', {
         method: 'POST',
-        body: JSON.stringify({ prompt, permissionMode: mode, model, effort, refine }),
+        body: JSON.stringify({
+          prompt,
+          permissionMode: mode,
+          model: model === 'custom' ? customModel.trim() : model,
+          effort: effortDisabled ? '' : effort,
+          refine,
+        }),
       });
       setPrompt('');
       setRefine(false);
@@ -276,17 +282,45 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
             <option key={o.value} value={o.value}>{o.label}</option>
           ))}
         </select>
-        <select value={model} onChange={(e) => setModel(e.target.value)} className={SELECT_CLS} title="Model">
-          {MODELS.map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
-          ))}
+        <select
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          className={SELECT_CLS}
+          title={selectedInfo?.description || 'Model'}
+        >
+          <option value="">Default model</option>
+          {models
+            .filter((m) => m.value !== 'default')
+            .map((m) => (
+              <option key={m.value} value={m.value} title={m.description}>
+                {m.label}
+              </option>
+            ))}
+          <option value="custom">Custom…</option>
         </select>
-        <select value={effort} onChange={(e) => setEffort(e.target.value)} className={SELECT_CLS} title="Effort">
-          {EFFORTS.map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
+        <select
+          value={effortDisabled ? '' : effort}
+          onChange={(e) => setEffort(e.target.value)}
+          disabled={effortDisabled}
+          className={`${SELECT_CLS} disabled:opacity-40`}
+          title={effortDisabled ? 'This model has no effort control' : 'Effort'}
+        >
+          <option value="">Default effort</option>
+          {(effortLevels ?? []).map((l) => (
+            <option key={l} value={l}>
+              {l[0].toUpperCase() + l.slice(1)}
+            </option>
           ))}
         </select>
       </div>
+      {model === 'custom' && (
+        <input
+          value={customModel}
+          onChange={(e) => setCustomModel(e.target.value)}
+          placeholder="exact model id, e.g. claude-opus-4-7 or claude-sonnet-4-6"
+          className="w-full rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-1.5 text-xs placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600 font-mono"
+        />
+      )}
       <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
         <input
           type="checkbox"
@@ -405,8 +439,11 @@ function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => v
           {card.kind === 'spec' && '🎯 '}
           {card.title}
         </span>
-        <span className={`text-[10px] px-1.5 py-0.5 rounded-full shrink-0 ${STATUS_STYLES[card.status]}`}>
-          {card.status}
+        <span className="flex items-center gap-1 shrink-0">
+          <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${STATUS_STYLES[card.status]}`}>
+            {card.status}
+          </span>
+          <DeleteButton card={card} compact />
         </span>
       </div>
       <div className="flex items-center gap-2 mt-1">
@@ -424,6 +461,33 @@ function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => v
         </div>
       )}
     </div>
+  );
+}
+
+function DeleteButton({ card, compact }: { card: Card; compact?: boolean }) {
+  const del = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const warning =
+      card.status === 'running'
+        ? `Delete "${card.title}"? The running agent will be stopped and its changes discarded.`
+        : card.status === 'review'
+          ? `Delete "${card.title}"? Its unmerged changes will be discarded.`
+          : `Delete "${card.title}"?`;
+    if (window.confirm(warning)) {
+      api(`/api/cards/${card.id}`, { method: 'DELETE' }).catch((err) => alert(err.message));
+    }
+  };
+  if (compact) {
+    return (
+      <button onClick={del} title="Delete card" className="text-zinc-600 hover:text-red-400 text-xs px-0.5">
+        ✕
+      </button>
+    );
+  }
+  return (
+    <button onClick={del} className="rounded-lg bg-zinc-800 hover:bg-red-900 px-3 py-1.5 text-sm font-medium" title="Delete card">
+      🗑
+    </button>
   );
 }
 
@@ -539,6 +603,7 @@ function SessionView({
           <span className={`text-xs px-2 py-1 rounded-full ${STATUS_STYLES[card.status]}`}>
             {card.status}
           </span>
+          <DeleteButton card={card} />
           {card.status === 'backlog' || card.status === 'failed' ? (
             <button
               onClick={() => api(`/api/cards/${card.id}/start`, { method: 'POST' })}

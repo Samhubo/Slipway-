@@ -46,8 +46,16 @@ export interface PermissionRequest {
   createdAt: number;
 }
 
+export interface ModelOption {
+  value: string;
+  label: string;
+  description: string;
+  effortLevels: string[] | null;
+}
+
 export type WsMessage =
   | { type: 'card_update'; data: Card }
+  | { type: 'card_removed'; data: { id: string } }
   | { type: 'event'; data: EventRow }
   | { type: 'permission_request'; data: PermissionRequest }
   | { type: 'permission_resolved'; data: { id: string } };

@@ -12,6 +12,7 @@ import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
 import { CheckpointManager } from './checkpoints.js';
 import { startPreviewProxy } from './preview.js';
 import { getUsage } from './usage.js';
+import { getModels } from './models.js';
 import { readFileSync, existsSync as fsExistsSync } from 'node:fs';
 
 export interface ServerOptions {
@@ -151,6 +152,18 @@ export async function startServer(
   });
 
   app.get('/api/usage', async () => (await getUsage()) ?? { subscription: null, limits: [] });
+
+  app.get('/api/models', async () => getModels());
+
+  app.delete<{ Params: { id: string } }>('/api/cards/:id', async (req, reply) => {
+    const card = db.getCard(req.params.id);
+    if (!card) return reply.code(404).send({ error: 'card not found' });
+    if (sessions.isRunning(card.id)) sessions.stop(card.id);
+    await worktrees.remove(card);
+    db.deleteCard(card.id);
+    hub.broadcast('card_removed', { id: card.id });
+    return { ok: true };
+  });
 
   app.post<{ Params: { id: string } }>('/api/cards/:id/start', async (req, reply) => {
     const card = db.getCard(req.params.id);

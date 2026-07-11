@@ -156,6 +156,11 @@ export class Db {
     };
   }
 
+  deleteCard(id: string): void {
+    this.db.prepare('DELETE FROM events WHERE card_id = ?').run(id);
+    this.db.prepare('DELETE FROM cards WHERE id = ?').run(id);
+  }
+
   listEvents(cardId: string): EventRow[] {
     return this.db.prepare('SELECT * FROM events WHERE card_id = ? ORDER BY id').all(cardId) as EventRow[];
   }
