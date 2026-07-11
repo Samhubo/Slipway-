@@ -72,7 +72,8 @@ export class SessionManager {
       }
       this.updateCard(card.id, { status: 'running', started_at: Date.now(), finished_at: null });
 
-      const verifyConfig = loadVerifyConfig(this.projectDir);
+      // Spec cards only talk and read — no verify pipeline, no summary.
+      const verifyConfig = card.kind === 'spec' ? null : loadVerifyConfig(this.projectDir);
       const maxRetries = verifyConfig?.retries ?? 2;
       let prompt = promptOverride ?? card.prompt;
       let sessionFailed = false;
@@ -101,7 +102,7 @@ export class SessionManager {
       emit('diff', { diff });
       this.updateCard(card.id, { status: sessionFailed ? 'failed' : 'review', finished_at: Date.now() });
 
-      if (!sessionFailed && diff.trim()) {
+      if (!sessionFailed && diff.trim() && card.kind !== 'spec') {
         const title = verified ? card.title : `${card.title} (verification still failing)`;
         void summarizeDiff(this.projectDir, title, diff).then((summary) => {
           if (summary) this.updateCard(card.id, { summary });
@@ -131,6 +132,8 @@ export class SessionManager {
         permissionMode: card.permission_mode as PermissionMode,
         ...(card.model ? { model: MODEL_MAP[card.model] ?? card.model } : {}),
         ...(card.effort ? { effort: card.effort as Effort } : {}),
+        // Spec Coach must not modify anything: read-only tool set.
+        ...(card.kind === 'spec' ? { allowedTools: ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'] } : {}),
         settingSources: ['user', 'project'],
         abortController: abort,
         ...(card.session_id ? { resume: card.session_id } : {}),
@@ -149,6 +152,31 @@ export class SessionManager {
       emit('sdk', message);
       if (message.type === 'system' && message.subtype === 'init') {
         this.updateCard(card.id, { session_id: message.session_id });
+      }
+      // Spec Coach hands off implementation work as a ```slipway-cards``` JSON
+      // block — turn each entry into a real backlog card.
+      if (card.kind === 'spec' && message.type === 'assistant') {
+        for (const block of message.message?.content ?? []) {
+          if (block.type !== 'text') continue;
+          for (const match of block.text.matchAll(/```slipway-cards\s*([\s\S]*?)```/g)) {
+            try {
+              const specs = JSON.parse(match[1]) as { title?: string; prompt?: string }[];
+              const created = specs
+                .filter((s) => s.prompt?.trim())
+                .map((s) => {
+                  const c = this.db.createCard({
+                    title: s.title?.trim() || s.prompt!.trim().slice(0, 60),
+                    prompt: s.prompt!.trim(),
+                  });
+                  this.hub.broadcast('card_update', c);
+                  return c.title;
+                });
+              if (created.length) emit('spawned_cards', { titles: created });
+            } catch {
+              emit('error', { message: 'Spec Coach produced an unparseable slipway-cards block' });
+            }
+          }
+        }
       }
       // After each tool-result round-trip the agent's changes are on disk:
       // snapshot them so the Timeline can restore to this exact moment.

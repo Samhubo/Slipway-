@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Card, CardStatus, EventRow, PermissionRequest, UsageData, WsMessage } from './types';
 
 const MODES = [
-  { value: 'acceptEdits', label: 'Accept edits' },
   { value: 'bypassPermissions', label: 'Auto (no prompts)' },
+  { value: 'acceptEdits', label: 'Accept edits' },
   { value: 'default', label: 'Ask everything' },
   { value: 'plan', label: 'Plan only' },
 ];
@@ -82,7 +82,12 @@ export default function App() {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
 
+  const statusRef = useRef<Record<string, CardStatus>>({});
+
   useEffect(() => {
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission();
+    }
     api<{ name: string; previewUrl: string | null }>('/api/project').then((p) => {
       setProjectName(p.name);
       setPreviewUrl(p.previewUrl);
@@ -96,22 +101,36 @@ export default function App() {
     let closed = false;
     const connect = () => {
       ws = new WebSocket(`ws://${location.host}/ws`);
+      const notify = (title: string, body: string) => {
+        if (document.hasFocus()) return;
+        if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification(title, { body, silent: false });
+        }
+      };
       ws.onmessage = (e) => {
         const msg: WsMessage = JSON.parse(e.data);
         if (msg.type === 'card_update') {
+          const prev = statusRef.current[msg.data.id];
+          statusRef.current[msg.data.id] = msg.data.status;
+          if (prev === 'running' && msg.data.status === 'review') {
+            notify('⛵ Ready for review', msg.data.title);
+          } else if (prev === 'running' && msg.data.status === 'failed') {
+            notify('⛵ Card failed', msg.data.title);
+          }
           setCards((prev) => {
             const rest = prev.filter((c) => c.id !== msg.data.id);
             return [msg.data, ...rest].sort((a, b) => b.created_at - a.created_at);
           });
+        } else if (msg.type === 'permission_request') {
+          notify('⛵ Agent is waiting for permission', `${msg.data.toolName} — click to review`);
+          setPermissions((prev) =>
+            prev.some((p) => p.id === msg.data.id) ? prev : [...prev, msg.data]
+          );
         } else if (msg.type === 'event') {
           setEvents((prev) => ({
             ...prev,
             [msg.data.card_id]: [...(prev[msg.data.card_id] ?? []), msg.data],
           }));
-        } else if (msg.type === 'permission_request') {
-          setPermissions((prev) =>
-            prev.some((p) => p.id === msg.data.id) ? prev : [...prev, msg.data]
-          );
         } else if (msg.type === 'permission_resolved') {
           setPermissions((prev) => prev.filter((p) => p.id !== msg.data.id));
         }
@@ -217,9 +236,10 @@ const SELECT_CLS =
 
 function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
   const [prompt, setPrompt] = useState('');
-  const [mode, setMode] = useState('acceptEdits');
+  const [mode, setMode] = useState('bypassPermissions');
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
+  const [refine, setRefine] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
@@ -228,9 +248,10 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
     try {
       const card = await api<Card>('/api/cards', {
         method: 'POST',
-        body: JSON.stringify({ prompt, permissionMode: mode, model, effort }),
+        body: JSON.stringify({ prompt, permissionMode: mode, model, effort, refine }),
       });
       setPrompt('');
+      setRefine(false);
       onCreated(card);
     } finally {
       setBusy(false);
@@ -266,12 +287,21 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
           ))}
         </select>
       </div>
+      <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={refine}
+          onChange={(e) => setRefine(e.target.checked)}
+          className="accent-blue-600"
+        />
+        🎯 Spec Coach — clarify first, then generate a batch of small cards
+      </label>
       <button
         onClick={submit}
         disabled={!prompt.trim() || busy}
         className="w-full rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 py-1.5 text-sm font-medium"
       >
-        Create card
+        {refine ? 'Start spec session' : 'Create card'}
       </button>
     </div>
   );
@@ -371,7 +401,10 @@ function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => v
       }`}
     >
       <div className="flex items-start justify-between gap-2">
-        <span className="text-sm leading-snug">{card.title}</span>
+        <span className="text-sm leading-snug">
+          {card.kind === 'spec' && '🎯 '}
+          {card.title}
+        </span>
         <span className={`text-[10px] px-1.5 py-0.5 rounded-full shrink-0 ${STATUS_STYLES[card.status]}`}>
           {card.status}
         </span>
@@ -539,6 +572,8 @@ function SessionView({
         {diff != null && diff !== '' && <DiffView diff={diff} />}
       </div>
 
+      {(card.status === 'review' || card.status === 'failed') && <ReplyBox card={card} />}
+
       {checkpoints.length > 0 && (
         <footer className="border-t border-zinc-800 px-6 py-3">
           <div className="flex items-center gap-2 overflow-x-auto">
@@ -568,6 +603,44 @@ function SessionView({
           </div>
         </footer>
       )}
+    </div>
+  );
+}
+
+function ReplyBox({ card }: { card: Card }) {
+  const [text, setText] = useState('');
+  const send = () => {
+    if (!text.trim()) return;
+    api(`/api/cards/${card.id}/sendback`, {
+      method: 'POST',
+      body: JSON.stringify({ comment: text.trim() }),
+    })
+      .then(() => setText(''))
+      .catch((err) => alert(err.message));
+  };
+  return (
+    <div className="border-t border-zinc-800 px-6 py-3 flex gap-2">
+      <textarea
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send();
+        }}
+        rows={2}
+        placeholder={
+          card.kind === 'spec'
+            ? 'Answer the questions… (the coach will then generate cards)'
+            : 'Reply to the agent — it resumes this session…'
+        }
+        className="flex-1 resize-none rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-sm placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+      />
+      <button
+        onClick={send}
+        disabled={!text.trim()}
+        className="rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 px-4 text-sm font-medium"
+      >
+        Send
+      </button>
     </div>
   );
 }
@@ -609,6 +682,19 @@ function EventItem({ event }: { event: EventRow }) {
   }
   if (event.type === 'verify_start') {
     return <div className="text-xs text-zinc-500">⛵ vibe check running…</div>;
+  }
+  if (event.type === 'spawned_cards') {
+    return (
+      <div className="rounded-xl border border-blue-700/50 bg-blue-950/30 p-4">
+        <p className="text-sm font-medium text-blue-300 mb-1">🎯 Spec Coach created {payload.titles.length} cards</p>
+        <ul className="text-xs text-zinc-400 list-disc list-inside space-y-0.5">
+          {payload.titles.map((t: string, i: number) => (
+            <li key={i}>{t}</li>
+          ))}
+        </ul>
+        <p className="text-xs text-zinc-500 mt-2">They're waiting in Backlog — drag them to Running.</p>
+      </div>
+    );
   }
   if (event.type === 'verify') {
     return (

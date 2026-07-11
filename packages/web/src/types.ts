@@ -11,6 +11,7 @@ export interface Card {
   cost_usd: number | null;
   model: string | null;
   effort: string | null;
+  kind: string;
   started_at: number | null;
   finished_at: number | null;
   created_at: number;

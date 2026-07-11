@@ -20,6 +20,26 @@ export interface ServerOptions {
   host?: string;
 }
 
+function specCoachPrompt(idea: string): string {
+  return `You are Slipway's Spec Coach. The user wants to build:
+
+"${idea}"
+
+You may read the project to understand its current state, but you must NOT write, edit, or create any files, and you must NOT implement anything.
+
+Step 1 (this turn): Ask the 3-5 most important clarifying questions — the ones whose answers most change what gets built. Number them and suggest 2-3 concrete options each. Then stop and wait for the user's reply.
+
+Step 2 (after the user answers): Reply with
+(a) a short spec: what will be built, key decisions, what is explicitly out of scope;
+(b) a fenced code block tagged exactly \`slipway-cards\` containing a JSON array of 3-8 small implementation cards in build order, e.g.:
+
+\`\`\`slipway-cards
+[{"title": "Scaffold Vite app", "prompt": "Scaffold a Vite + vanilla TS app with ..."}]
+\`\`\`
+
+Each card prompt must be fully self-contained (repeat the relevant spec decisions inside it — the implementing agent will not see this conversation). If the user's answers raise a critical new question, ask it instead and wait again.`;
+}
+
 function webDistDir(): string | null {
   try {
     const require = createRequire(import.meta.url);
@@ -106,16 +126,25 @@ export async function startServer(
   app.get('/api/cards', async () => db.listCards());
 
   app.post<{
-    Body: { title?: string; prompt?: string; permissionMode?: string; model?: string; effort?: string };
+    Body: {
+      title?: string;
+      prompt?: string;
+      permissionMode?: string;
+      model?: string;
+      effort?: string;
+      refine?: boolean;
+    };
   }>('/api/cards', async (req, reply) => {
-    const { title, prompt, permissionMode, model, effort } = req.body ?? {};
+    const { title, prompt, permissionMode, model, effort, refine } = req.body ?? {};
     if (!prompt?.trim()) return reply.code(400).send({ error: 'prompt is required' });
+    const idea = prompt.trim();
     const card = db.createCard({
-      title: title?.trim() || prompt.trim().slice(0, 60),
-      prompt: prompt.trim(),
+      title: (title?.trim() || idea.slice(0, 60)) + (refine ? ' (spec)' : ''),
+      prompt: refine ? specCoachPrompt(idea) : idea,
       permissionMode: permissionMode || undefined,
       model: model || undefined,
       effort: effort || undefined,
+      kind: refine ? 'spec' : 'task',
     });
     hub.broadcast('card_update', card);
     return card;

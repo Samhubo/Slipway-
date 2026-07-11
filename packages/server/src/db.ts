@@ -19,6 +19,7 @@ export interface Card {
   session_id: string | null;
   model: string | null;
   effort: string | null;
+  kind: string; // 'task' | 'spec'
   started_at: number | null;
   finished_at: number | null;
   created_at: number;
@@ -71,6 +72,7 @@ export class Db {
       'ALTER TABLE cards ADD COLUMN effort TEXT',
       'ALTER TABLE cards ADD COLUMN started_at INTEGER',
       'ALTER TABLE cards ADD COLUMN finished_at INTEGER',
+      "ALTER TABLE cards ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'",
     ]) {
       try {
         this.db.exec(ddl);
@@ -86,6 +88,7 @@ export class Db {
     permissionMode?: string;
     model?: string;
     effort?: string;
+    kind?: string;
   }): Card {
     const now = Date.now();
     const card: Card = {
@@ -93,7 +96,7 @@ export class Db {
       title: input.title,
       prompt: input.prompt,
       status: 'backlog',
-      permission_mode: input.permissionMode ?? 'acceptEdits',
+      permission_mode: input.permissionMode ?? 'bypassPermissions',
       branch: null,
       worktree: null,
       base_branch: null,
@@ -102,6 +105,7 @@ export class Db {
       session_id: null,
       model: input.model ?? null,
       effort: input.effort ?? null,
+      kind: input.kind ?? 'task',
       started_at: null,
       finished_at: null,
       created_at: now,
@@ -109,8 +113,8 @@ export class Db {
     };
     this.db
       .prepare(
-        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, created_at, updated_at)
-         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @created_at, @updated_at)`
+        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, kind, created_at, updated_at)
+         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @kind, @created_at, @updated_at)`
       )
       .run(card);
     return card;
