@@ -10,6 +10,8 @@ import { SessionManager } from './agents.js';
 import { WorktreeManager } from './worktrees.js';
 import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
 import { CheckpointManager } from './checkpoints.js';
+import { startPreviewProxy } from './preview.js';
+import { readFileSync, existsSync as fsExistsSync } from 'node:fs';
 
 export interface ServerOptions {
   projectDir: string;
@@ -49,7 +51,51 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
     hub.addClient(socket);
   });
 
-  app.get('/api/project', async () => ({ projectDir, name: projectDir.split('/').filter(Boolean).pop() }));
+  // Preview proxy: mirrors the project's dev server with the Lens overlay
+  // injected. Configured via .slipway/config.json → preview.url (falls back
+  // to verify.app.url).
+  let previewUrl: string | null = null;
+  const configPath = join(projectDir, '.slipway', 'config.json');
+  if (fsExistsSync(configPath)) {
+    try {
+      const config = JSON.parse(readFileSync(configPath, 'utf8'));
+      const target: string | undefined = config.preview?.url ?? config.verify?.app?.url;
+      if (target) {
+        const proxy = await startPreviewProxy({
+          target,
+          port: port + 1,
+          host,
+          onLens: async (lens) => {
+            const prompt = [
+              'UI change request captured with Slipway Lens (user clicked an element in the running app).',
+              `Page: ${lens.page}`,
+              `Element selector: ${lens.selector}`,
+              lens.component ? `React component: ${lens.component}` : null,
+              lens.source ? `Source hint: ${lens.source.file}:${lens.source.line}` : null,
+              `Element HTML: ${lens.outerHTML}`,
+              '',
+              `Instruction: ${lens.instruction}`,
+              '',
+              'Locate the code that renders this element and implement the instruction.',
+            ]
+              .filter((l) => l !== null)
+              .join('\n');
+            const card = db.createCard({ title: `Lens: ${lens.instruction.slice(0, 60)}`, prompt });
+            hub.broadcast('card_update', card);
+          },
+        });
+        previewUrl = proxy.url;
+      }
+    } catch {
+      // malformed config or occupied port: preview is optional
+    }
+  }
+
+  app.get('/api/project', async () => ({
+    projectDir,
+    name: projectDir.split('/').filter(Boolean).pop(),
+    previewUrl,
+  }));
 
   app.get('/api/cards', async () => db.listCards());
 

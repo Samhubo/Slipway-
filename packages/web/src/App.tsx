@@ -24,9 +24,14 @@ export default function App() {
   const [permissions, setPermissions] = useState<PermissionRequest[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [projectName, setProjectName] = useState('');
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
 
   useEffect(() => {
-    api<{ name: string }>('/api/project').then((p) => setProjectName(p.name));
+    api<{ name: string; previewUrl: string | null }>('/api/project').then((p) => {
+      setProjectName(p.name);
+      setPreviewUrl(p.previewUrl);
+    });
     api<Card[]>('/api/cards').then(setCards);
     api<PermissionRequest[]>('/api/permissions').then(setPermissions);
   }, []);
@@ -86,6 +91,28 @@ export default function App() {
           <h1 className="text-lg font-semibold tracking-tight">
             ⛵ Slipway <span className="text-zinc-500 text-sm font-normal">/ {projectName}</span>
           </h1>
+          {previewUrl && (
+            <div className="flex gap-1 mt-2">
+              <button
+                onClick={() => {
+                  setShowPreview(false);
+                  setSelectedId(null);
+                }}
+                className={`text-xs px-2.5 py-1 rounded-full ${!showPreview ? 'bg-zinc-700' : 'bg-zinc-900 text-zinc-500'}`}
+              >
+                Board
+              </button>
+              <button
+                onClick={() => {
+                  setShowPreview(true);
+                  setSelectedId(null);
+                }}
+                className={`text-xs px-2.5 py-1 rounded-full ${showPreview ? 'bg-zinc-700' : 'bg-zinc-900 text-zinc-500'}`}
+              >
+                Preview + Lens
+              </button>
+            </div>
+          )}
         </header>
         <NewCardForm onCreated={(card) => selectCard(card.id)} />
         <div className="flex-1 overflow-y-auto px-2 pb-4 space-y-1">
@@ -118,6 +145,8 @@ export default function App() {
             permissions={permissions.filter((p) => p.cardId === selected.id)}
             onBack={() => setSelectedId(null)}
           />
+        ) : showPreview && previewUrl ? (
+          <iframe src={previewUrl} className="w-full h-full border-0 bg-white" title="Preview" />
         ) : (
           <Board cards={cards} onSelect={selectCard} />
         )}
