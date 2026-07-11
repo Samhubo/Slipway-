@@ -1,5 +1,55 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Card, CardStatus, EventRow, PermissionRequest, WsMessage } from './types';
+import type { Card, CardStatus, EventRow, PermissionRequest, UsageData, WsMessage } from './types';
+
+const MODES = [
+  { value: 'acceptEdits', label: 'Accept edits' },
+  { value: 'bypassPermissions', label: 'Auto (no prompts)' },
+  { value: 'default', label: 'Ask everything' },
+  { value: 'plan', label: 'Plan only' },
+];
+const MODELS = [
+  { value: '', label: 'Default model' },
+  { value: 'fable', label: 'Fable 5' },
+  { value: 'opus', label: 'Opus' },
+  { value: 'sonnet', label: 'Sonnet' },
+  { value: 'haiku', label: 'Haiku' },
+];
+const EFFORTS = [
+  { value: '', label: 'Default effort' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'max', label: 'Max' },
+];
+
+function fmtDur(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+/** Re-renders every second while active — drives the elapsed-time tickers. */
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [active]);
+  return now;
+}
+
+/** Median duration of finished cards — an honest "typically takes" estimate. */
+function typicalDuration(cards: Card[]): number | null {
+  const durations = cards
+    .filter((c) => c.started_at && c.finished_at && c.finished_at > c.started_at)
+    .map((c) => c.finished_at! - c.started_at!)
+    .sort((a, b) => a - b);
+  if (durations.length === 0) return null;
+  return durations[Math.floor(durations.length / 2)];
+}
 
 const STATUS_STYLES: Record<CardStatus, string> = {
   backlog: 'bg-zinc-700 text-zinc-200',
@@ -141,6 +191,7 @@ export default function App() {
             <p className="text-zinc-500 text-sm px-3 pt-4">No cards yet. Describe a task above.</p>
           )}
         </div>
+        <UsageMeter />
       </aside>
       <main className="flex-1 overflow-hidden">
         {selected ? (
@@ -149,6 +200,7 @@ export default function App() {
             events={events[selected.id] ?? []}
             permissions={permissions.filter((p) => p.cardId === selected.id)}
             onBack={() => setSelectedId(null)}
+            typicalMs={typicalDuration(cards)}
           />
         ) : showPreview && previewUrl ? (
           <iframe src={previewUrl} className="w-full h-full border-0 bg-white" title="Preview" />
@@ -160,8 +212,14 @@ export default function App() {
   );
 }
 
+const SELECT_CLS =
+  'flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-1.5 py-1 text-xs text-zinc-300 focus:outline-none';
+
 function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
   const [prompt, setPrompt] = useState('');
+  const [mode, setMode] = useState('acceptEdits');
+  const [model, setModel] = useState('');
+  const [effort, setEffort] = useState('');
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
@@ -170,7 +228,7 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
     try {
       const card = await api<Card>('/api/cards', {
         method: 'POST',
-        body: JSON.stringify({ prompt }),
+        body: JSON.stringify({ prompt, permissionMode: mode, model, effort }),
       });
       setPrompt('');
       onCreated(card);
@@ -191,6 +249,23 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
         rows={3}
         className="w-full resize-none rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-sm placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
       />
+      <div className="flex gap-1.5">
+        <select value={mode} onChange={(e) => setMode(e.target.value)} className={SELECT_CLS} title="Permission mode">
+          {MODES.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
+        <select value={model} onChange={(e) => setModel(e.target.value)} className={SELECT_CLS} title="Model">
+          {MODELS.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
+        <select value={effort} onChange={(e) => setEffort(e.target.value)} className={SELECT_CLS} title="Effort">
+          {EFFORTS.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
+      </div>
       <button
         onClick={submit}
         disabled={!prompt.trim() || busy}
@@ -198,6 +273,44 @@ function NewCardForm({ onCreated }: { onCreated: (card: Card) => void }) {
       >
         Create card
       </button>
+    </div>
+  );
+}
+
+function UsageMeter() {
+  const [usage, setUsage] = useState<UsageData | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = () => api<UsageData>('/api/usage').then((u) => alive && setUsage(u)).catch(() => {});
+    load();
+    const t = setInterval(load, 60_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  if (!usage || usage.limits.length === 0) return null;
+  return (
+    <div className="px-4 py-3 border-t border-zinc-800 space-y-2">
+      <p className="text-[10px] uppercase tracking-wide text-zinc-500">
+        Claude usage{usage.subscription ? ` · ${usage.subscription}` : ''}
+      </p>
+      {usage.limits.map((l) => {
+        const color = l.percent >= 90 ? 'bg-red-500' : l.percent >= 70 ? 'bg-amber-500' : 'bg-emerald-600';
+        const resetIn = l.resetsAt ? fmtDur(new Date(l.resetsAt).getTime() - Date.now()) : null;
+        return (
+          <div key={l.kind + l.label} title={resetIn ? `resets in ${resetIn}` : undefined}>
+            <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
+              <span className="truncate">{l.label}</span>
+              <span>{Math.round(l.percent)}%</span>
+            </div>
+            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+              <div className={`h-full ${color}`} style={{ width: `${Math.min(100, l.percent)}%` }} />
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -263,9 +376,15 @@ function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => v
           {card.status}
         </span>
       </div>
-      {card.cost_usd != null && (
-        <div className="text-[10px] text-zinc-500 mt-1">${card.cost_usd.toFixed(4)}</div>
-      )}
+      <div className="flex items-center gap-2 mt-1">
+        {card.status === 'running' && <Timing card={card} typicalMs={null} />}
+        {card.cost_usd != null && (
+          <span className="text-[10px] text-zinc-500">${card.cost_usd.toFixed(4)}</span>
+        )}
+        {(card.model || card.effort) && (
+          <span className="text-[10px] text-zinc-600">{[card.model, card.effort].filter(Boolean).join('·')}</span>
+        )}
+      </div>
       {card.status === 'review' && (
         <div className="flex gap-1.5 mt-2" onClick={(e) => e.stopPropagation()}>
           <ReviewActions card={card} compact />
@@ -311,16 +430,35 @@ function ReviewActions({ card, compact }: { card: Card; compact?: boolean }) {
   );
 }
 
+function Timing({ card, typicalMs }: { card: Card; typicalMs: number | null }) {
+  const running = card.status === 'running';
+  const now = useNow(running);
+  if (running && card.started_at) {
+    return (
+      <span className="text-xs text-zinc-400 tabular-nums">
+        ⏱ {fmtDur(now - card.started_at)}
+        {typicalMs != null && <span className="text-zinc-600"> · usually ~{fmtDur(typicalMs)}</span>}
+      </span>
+    );
+  }
+  if (card.started_at && card.finished_at) {
+    return <span className="text-xs text-zinc-500 tabular-nums">took {fmtDur(card.finished_at - card.started_at)}</span>;
+  }
+  return null;
+}
+
 function SessionView({
   card,
   events,
   permissions,
   onBack,
+  typicalMs,
 }: {
   card: Card;
   events: EventRow[];
   permissions: PermissionRequest[];
   onBack: () => void;
+  typicalMs: number | null;
 }) {
   const feedRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -356,6 +494,12 @@ function SessionView({
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {card.status === 'review' && <ReviewActions card={card} />}
+          <Timing card={card} typicalMs={typicalMs} />
+          {(card.model || card.effort) && (
+            <span className="text-xs text-zinc-600">
+              {[card.model, card.effort].filter(Boolean).join(' · ')}
+            </span>
+          )}
           {card.cost_usd != null && (
             <span className="text-xs text-zinc-500">${card.cost_usd.toFixed(4)}</span>
           )}

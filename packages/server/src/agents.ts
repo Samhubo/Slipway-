@@ -9,6 +9,17 @@ import { loadVerifyConfig, runVerify } from './verify.js';
 
 type Emit = (type: string, payload: unknown) => void;
 
+// Friendly names from the UI → what the SDK/CLI accepts. Aliases like
+// 'sonnet' resolve to the latest model of that family.
+const MODEL_MAP: Record<string, string> = {
+  fable: 'claude-fable-5',
+  opus: 'opus',
+  sonnet: 'sonnet',
+  haiku: 'haiku',
+};
+
+type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 /** Runs one Claude Agent SDK session per card, streaming every SDK message
  *  into the event log and out to connected UIs. Cards in a git repo get an
  *  isolated worktree so any number can run in parallel. After each session the
@@ -59,7 +70,7 @@ export class SessionManager {
         }
         cwd = card.worktree!;
       }
-      this.updateCard(card.id, { status: 'running' });
+      this.updateCard(card.id, { status: 'running', started_at: Date.now(), finished_at: null });
 
       const verifyConfig = loadVerifyConfig(this.projectDir);
       const maxRetries = verifyConfig?.retries ?? 2;
@@ -88,7 +99,7 @@ export class SessionManager {
         ? await branchDiff(card.worktree, card.base_branch!)
         : await workingTreeDiff(cwd);
       emit('diff', { diff });
-      this.updateCard(card.id, { status: sessionFailed ? 'failed' : 'review' });
+      this.updateCard(card.id, { status: sessionFailed ? 'failed' : 'review', finished_at: Date.now() });
 
       if (!sessionFailed && diff.trim()) {
         const title = verified ? card.title : `${card.title} (verification still failing)`;
@@ -99,7 +110,10 @@ export class SessionManager {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       emit('error', { message });
-      this.updateCard(card.id, { status: abort.signal.aborted ? 'backlog' : 'failed' });
+      this.updateCard(card.id, {
+        status: abort.signal.aborted ? 'backlog' : 'failed',
+        finished_at: Date.now(),
+      });
     } finally {
       this.running.delete(card.id);
     }
@@ -115,6 +129,8 @@ export class SessionManager {
         // git status) — without it agents guess absolute paths.
         systemPrompt: { type: 'preset', preset: 'claude_code' },
         permissionMode: card.permission_mode as PermissionMode,
+        ...(card.model ? { model: MODEL_MAP[card.model] ?? card.model } : {}),
+        ...(card.effort ? { effort: card.effort as Effort } : {}),
         settingSources: ['user', 'project'],
         abortController: abort,
         ...(card.session_id ? { resume: card.session_id } : {}),

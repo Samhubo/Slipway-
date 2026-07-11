@@ -17,6 +17,10 @@ export interface Card {
   summary: string | null;
   cost_usd: number | null;
   session_id: string | null;
+  model: string | null;
+  effort: string | null;
+  started_at: number | null;
+  finished_at: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -61,14 +65,28 @@ export class Db {
       );
       CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id, id);
     `);
-    try {
-      this.db.exec('ALTER TABLE cards ADD COLUMN session_id TEXT');
-    } catch {
-      // column already exists
+    for (const ddl of [
+      'ALTER TABLE cards ADD COLUMN session_id TEXT',
+      'ALTER TABLE cards ADD COLUMN model TEXT',
+      'ALTER TABLE cards ADD COLUMN effort TEXT',
+      'ALTER TABLE cards ADD COLUMN started_at INTEGER',
+      'ALTER TABLE cards ADD COLUMN finished_at INTEGER',
+    ]) {
+      try {
+        this.db.exec(ddl);
+      } catch {
+        // column already exists
+      }
     }
   }
 
-  createCard(input: { title: string; prompt: string; permissionMode?: string }): Card {
+  createCard(input: {
+    title: string;
+    prompt: string;
+    permissionMode?: string;
+    model?: string;
+    effort?: string;
+  }): Card {
     const now = Date.now();
     const card: Card = {
       id: randomUUID().slice(0, 8),
@@ -82,13 +100,17 @@ export class Db {
       summary: null,
       cost_usd: null,
       session_id: null,
+      model: input.model ?? null,
+      effort: input.effort ?? null,
+      started_at: null,
+      finished_at: null,
       created_at: now,
       updated_at: now,
     };
     this.db
       .prepare(
-        `INSERT INTO cards (id, title, prompt, status, permission_mode, created_at, updated_at)
-         VALUES (@id, @title, @prompt, @status, @permission_mode, @created_at, @updated_at)`
+        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, created_at, updated_at)
+         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @created_at, @updated_at)`
       )
       .run(card);
     return card;
@@ -103,7 +125,10 @@ export class Db {
   }
 
   updateCard(id: string, fields: Partial<Card>): Card | undefined {
-    const allowed = ['status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd', 'prompt', 'title', 'session_id'];
+    const allowed = [
+      'status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd',
+      'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at',
+    ];
     const keys = Object.keys(fields).filter((k) => allowed.includes(k));
     if (keys.length === 0) return this.getCard(id);
     const sets = keys.map((k) => `${k} = @${k}`).join(', ');

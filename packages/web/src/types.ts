@@ -9,8 +9,24 @@ export interface Card {
   branch: string | null;
   summary: string | null;
   cost_usd: number | null;
+  model: string | null;
+  effort: string | null;
+  started_at: number | null;
+  finished_at: number | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface UsageLimit {
+  kind: string;
+  label: string;
+  percent: number;
+  resetsAt: string | null;
+}
+
+export interface UsageData {
+  subscription: string | null;
+  limits: UsageLimit[];
 }
 
 export interface EventRow {

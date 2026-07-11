@@ -11,6 +11,7 @@ import { WorktreeManager } from './worktrees.js';
 import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
 import { CheckpointManager } from './checkpoints.js';
 import { startPreviewProxy } from './preview.js';
+import { getUsage } from './usage.js';
 import { readFileSync, existsSync as fsExistsSync } from 'node:fs';
 
 export interface ServerOptions {
@@ -104,17 +105,23 @@ export async function startServer(
 
   app.get('/api/cards', async () => db.listCards());
 
-  app.post<{ Body: { title?: string; prompt?: string; permissionMode?: string } }>('/api/cards', async (req, reply) => {
-    const { title, prompt, permissionMode } = req.body ?? {};
+  app.post<{
+    Body: { title?: string; prompt?: string; permissionMode?: string; model?: string; effort?: string };
+  }>('/api/cards', async (req, reply) => {
+    const { title, prompt, permissionMode, model, effort } = req.body ?? {};
     if (!prompt?.trim()) return reply.code(400).send({ error: 'prompt is required' });
     const card = db.createCard({
       title: title?.trim() || prompt.trim().slice(0, 60),
       prompt: prompt.trim(),
-      permissionMode,
+      permissionMode: permissionMode || undefined,
+      model: model || undefined,
+      effort: effort || undefined,
     });
     hub.broadcast('card_update', card);
     return card;
   });
+
+  app.get('/api/usage', async () => (await getUsage()) ?? { subscription: null, limits: [] });
 
   app.post<{ Params: { id: string } }>('/api/cards/:id/start', async (req, reply) => {
     const card = db.getCard(req.params.id);
