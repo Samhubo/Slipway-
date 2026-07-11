@@ -1,0 +1,15 @@
+{
+  "name": "@slipway/desktop",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "slipway": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "^38.4.0"
+  }
+}

@@ -30,7 +30,9 @@ function webDistDir(): string | null {
   }
 }
 
-export async function startServer(opts: ServerOptions): Promise<{ url: string; close: () => Promise<void> }> {
+export async function startServer(
+  opts: ServerOptions
+): Promise<{ url: string; port: number; close: () => Promise<void> }> {
   const { projectDir, port = 4177, host = '127.0.0.1' } = opts;
   const db = new Db(projectDir);
   const hub = new Hub();
@@ -51,19 +53,21 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
     hub.addClient(socket);
   });
 
-  // Preview proxy: mirrors the project's dev server with the Lens overlay
-  // injected. Configured via .slipway/config.json → preview.url (falls back
-  // to verify.app.url).
+  // Preview proxy (started after listen, once the real port is known): mirrors
+  // the project's dev server with the Lens overlay injected. Configured via
+  // .slipway/config.json → preview.url (falls back to verify.app.url).
   let previewUrl: string | null = null;
-  const configPath = join(projectDir, '.slipway', 'config.json');
-  if (fsExistsSync(configPath)) {
+  let closePreview: (() => Promise<void>) | null = null;
+  const startPreview = async (actualPort: number) => {
+    const configPath = join(projectDir, '.slipway', 'config.json');
+    if (!fsExistsSync(configPath)) return;
     try {
       const config = JSON.parse(readFileSync(configPath, 'utf8'));
       const target: string | undefined = config.preview?.url ?? config.verify?.app?.url;
       if (target) {
         const proxy = await startPreviewProxy({
           target,
-          port: port + 1,
+          port: actualPort + 1,
           host,
           onLens: async (lens) => {
             const prompt = [
@@ -85,11 +89,12 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
           },
         });
         previewUrl = proxy.url;
+        closePreview = proxy.close;
       }
     } catch {
       // malformed config or occupied port: preview is optional
     }
-  }
+  };
 
   app.get('/api/project', async () => ({
     projectDir,
@@ -221,8 +226,15 @@ export async function startServer(opts: ServerOptions): Promise<{ url: string; c
   );
 
   await app.listen({ port, host });
+  const address = app.server.address();
+  const actualPort = typeof address === 'object' && address ? address.port : port;
+  await startPreview(actualPort);
   return {
-    url: `http://${host}:${port}`,
-    close: () => app.close(),
+    url: `http://${host}:${actualPort}`,
+    port: actualPort,
+    close: async () => {
+      await closePreview?.().catch(() => {});
+      await app.close();
+    },
   };
 }
