@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Card, CardStatus, EventRow, ModelOption, PermissionRequest, UsageData, WsMessage } from './types';
+import type { Account, Card, CardStatus, EventRow, ModelOption, PermissionRequest, WsMessage } from './types';
 
 const MODES = [
   { value: 'bypassPermissions', label: 'Auto (no prompts)' },
@@ -69,6 +69,16 @@ export default function App() {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [models, setModels] = useState<ModelOption[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+
+  const loadAccounts = useCallback(() => {
+    api<Account[]>('/api/accounts').then(setAccounts).catch(() => {});
+  }, []);
+  useEffect(() => {
+    loadAccounts();
+    const t = setInterval(loadAccounts, 60_000);
+    return () => clearInterval(t);
+  }, [loadAccounts]);
 
   const statusRef = useRef<Record<string, CardStatus>>({});
 
@@ -181,7 +191,7 @@ export default function App() {
             </div>
           )}
         </header>
-        <NewCardForm models={models} onCreated={(card) => selectCard(card.id)} />
+        <NewCardForm models={models} accounts={accounts} onCreated={(card) => selectCard(card.id)} />
         <div className="flex-1 overflow-y-auto px-2 pb-4 space-y-1">
           {cards.map((card) => (
             <button
@@ -203,7 +213,7 @@ export default function App() {
             <p className="text-zinc-500 text-sm px-3 pt-4">No cards yet. Describe a task above.</p>
           )}
         </div>
-        <UsageMeter />
+        <AccountsPanel accounts={accounts} onChanged={loadAccounts} />
       </aside>
       <main className="flex-1 overflow-hidden">
         {selected ? (
@@ -227,14 +237,24 @@ export default function App() {
 const SELECT_CLS =
   'flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-1.5 py-1 text-xs text-zinc-300 focus:outline-none';
 
-function NewCardForm({ models, onCreated }: { models: ModelOption[]; onCreated: (card: Card) => void }) {
+function NewCardForm({
+  models,
+  accounts,
+  onCreated,
+}: {
+  models: ModelOption[];
+  accounts: Account[];
+  onCreated: (card: Card) => void;
+}) {
   const [prompt, setPrompt] = useState('');
   const [mode, setMode] = useState('bypassPermissions');
   const [model, setModel] = useState('');
   const [customModel, setCustomModel] = useState('');
   const [effort, setEffort] = useState('');
+  const [account, setAccount] = useState('auto');
   const [refine, setRefine] = useState(false);
   const [busy, setBusy] = useState(false);
+  const loggedIn = accounts.filter((a) => a.loggedIn);
 
   const selectedInfo = models.find((m) => m.value === model);
   // Unknown (custom/default) models keep the full effort list; known models
@@ -254,6 +274,7 @@ function NewCardForm({ models, onCreated }: { models: ModelOption[]; onCreated: 
           model: model === 'custom' ? customModel.trim() : model,
           effort: effortDisabled ? '' : effort,
           refine,
+          account,
         }),
       });
       setPrompt('');
@@ -313,6 +334,19 @@ function NewCardForm({ models, onCreated }: { models: ModelOption[]; onCreated: 
           ))}
         </select>
       </div>
+      {loggedIn.length > 1 && (
+        <select value={account} onChange={(e) => setAccount(e.target.value)} className={`${SELECT_CLS} w-full`} title="Claude account">
+          <option value="auto">Auto — least-loaded account</option>
+          {loggedIn.map((a) => (
+            <option key={a.name} value={a.name}>
+              {a.name}
+              {a.usage?.limits.find((l) => l.kind === 'session')
+                ? ` (5h: ${Math.round(a.usage.limits.find((l) => l.kind === 'session')!.percent)}%)`
+                : ''}
+            </option>
+          ))}
+        </select>
+      )}
       {model === 'custom' && (
         <input
           value={customModel}
@@ -341,40 +375,100 @@ function NewCardForm({ models, onCreated }: { models: ModelOption[]; onCreated: 
   );
 }
 
-function UsageMeter() {
-  const [usage, setUsage] = useState<UsageData | null>(null);
-  useEffect(() => {
-    let alive = true;
-    const load = () => api<UsageData>('/api/usage').then((u) => alive && setUsage(u)).catch(() => {});
-    load();
-    const t = setInterval(load, 60_000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
-
-  if (!usage || usage.limits.length === 0) return null;
+function UsageBar({ label, percent, resetsAt }: { label: string; percent: number; resetsAt: string | null }) {
+  const color = percent >= 90 ? 'bg-red-500' : percent >= 70 ? 'bg-amber-500' : 'bg-emerald-600';
+  const resetIn = resetsAt ? fmtDur(new Date(resetsAt).getTime() - Date.now()) : null;
   return (
-    <div className="px-4 py-3 border-t border-zinc-800 space-y-2">
-      <p className="text-[10px] uppercase tracking-wide text-zinc-500">
-        Claude usage{usage.subscription ? ` · ${usage.subscription}` : ''}
-      </p>
-      {usage.limits.map((l) => {
-        const color = l.percent >= 90 ? 'bg-red-500' : l.percent >= 70 ? 'bg-amber-500' : 'bg-emerald-600';
-        const resetIn = l.resetsAt ? fmtDur(new Date(l.resetsAt).getTime() - Date.now()) : null;
+    <div title={resetIn ? `resets in ${resetIn}` : undefined}>
+      <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
+        <span className="truncate">{label}</span>
+        <span>{Math.round(percent)}%</span>
+      </div>
+      <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+        <div className={`h-full ${color}`} style={{ width: `${Math.min(100, percent)}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged: () => void }) {
+  const [pending, setPending] = useState<{ name: string; command: string } | null>(null);
+
+  // While a login is pending, poll fast so the panel flips as soon as the
+  // user finishes the OAuth dance in the terminal.
+  useEffect(() => {
+    if (!pending) return;
+    const t = setInterval(onChanged, 5000);
+    return () => clearInterval(t);
+  }, [pending, onChanged]);
+  useEffect(() => {
+    if (pending && accounts.some((a) => a.name === pending.name && a.loggedIn)) setPending(null);
+  }, [accounts, pending]);
+
+  const addAccount = async () => {
+    const name = window.prompt('Name for the new Claude account (e.g. "work", "alt"):');
+    if (!name?.trim()) return;
+    try {
+      const created = await api<{ name: string; command: string }>('/api/accounts', {
+        method: 'POST',
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      setPending(created);
+      api(`/api/accounts/${created.name}/terminal`, { method: 'POST' }).catch(() => {});
+    } catch (err) {
+      alert((err as Error).message);
+    }
+  };
+
+  const multi = accounts.length > 1;
+  return (
+    <div className="px-4 py-3 border-t border-zinc-800 space-y-3 max-h-72 overflow-y-auto">
+      <div className="flex items-center justify-between">
+        <p className="text-[10px] uppercase tracking-wide text-zinc-500">Claude accounts</p>
+        <button onClick={addAccount} className="text-[11px] text-blue-400 hover:text-blue-300">＋ add</button>
+      </div>
+      {accounts.map((account) => {
+        const limits = account.usage?.limits ?? [];
+        // With several accounts, keep it compact: session + overall weekly.
+        const shown = multi ? limits.filter((l) => l.kind === 'session' || l.kind === 'weekly_all') : limits;
         return (
-          <div key={l.kind + l.label} title={resetIn ? `resets in ${resetIn}` : undefined}>
-            <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
-              <span className="truncate">{l.label}</span>
-              <span>{Math.round(l.percent)}%</span>
+          <div key={account.name} className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-zinc-300 font-medium">
+                {account.name}
+                {account.usage?.subscription && <span className="text-zinc-500"> · {account.usage.subscription}</span>}
+              </span>
+              <span className="flex items-center gap-1.5">
+                {!account.loggedIn && <span className="text-amber-400">not logged in</span>}
+                {account.name !== 'default' && (
+                  <button
+                    onClick={() => {
+                      if (window.confirm(`Remove account "${account.name}" (logs it out of Slipway)?`)) {
+                        api(`/api/accounts/${account.name}`, { method: 'DELETE' }).then(onChanged);
+                      }
+                    }}
+                    className="text-zinc-600 hover:text-red-400"
+                  >
+                    ✕
+                  </button>
+                )}
+              </span>
             </div>
-            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-              <div className={`h-full ${color}`} style={{ width: `${Math.min(100, l.percent)}%` }} />
-            </div>
+            {shown.map((l) => (
+              <UsageBar key={l.kind + l.label} label={l.label} percent={l.percent} resetsAt={l.resetsAt} />
+            ))}
           </div>
         );
       })}
+      {pending && (
+        <div className="rounded-lg border border-blue-700/50 bg-blue-950/30 p-2.5 space-y-1.5">
+          <p className="text-[11px] text-blue-300">
+            A terminal should have opened for <b>{pending.name}</b>. Finish the login there — this panel updates
+            automatically. If no terminal appeared, run:
+          </p>
+          <code className="block text-[10px] text-zinc-300 break-all select-all">{pending.command}</code>
+        </div>
+      )}
     </div>
   );
 }
@@ -592,9 +686,11 @@ function SessionView({
         <div className="flex items-center gap-2 shrink-0">
           {card.status === 'review' && <ReviewActions card={card} />}
           <Timing card={card} typicalMs={typicalMs} />
-          {(card.model || card.effort) && (
+          {(card.model || card.effort || (card.account && card.account !== 'default')) && (
             <span className="text-xs text-zinc-600">
-              {[card.model, card.effort].filter(Boolean).join(' · ')}
+              {[card.model, card.effort, card.account !== 'default' && card.account !== 'auto' ? `@${card.account}` : null]
+                .filter(Boolean)
+                .join(' · ')}
             </span>
           )}
           {card.cost_usd != null && (

@@ -57,6 +57,15 @@ The preview proxy serves on `port + 1` (default `4178`) and falls back to `verif
 when `preview.url` is not set. Screenshots need Playwright's browser once:
 `npx playwright install chromium`.
 
+## Multiple Claude accounts
+
+The Accounts panel (bottom of the sidebar) shows live usage bars per account and lets you
+add more logins with **＋ add**: each account gets an isolated `CLAUDE_CONFIG_DIR` under
+`~/.config/slipway/accounts/<name>`, and a terminal window opens for the one-time
+`claude setup-token` OAuth flow. Cards then have an account selector — pin a card to an
+account, or leave it on **Auto** to route each dispatch to the account with the most
+5-hour headroom. Accounts run in parallel with fully separate quota pools.
+
 ## Development
 
 ```sh

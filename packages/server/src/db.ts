@@ -20,6 +20,7 @@ export interface Card {
   model: string | null;
   effort: string | null;
   kind: string; // 'task' | 'spec'
+  account: string; // 'auto' | 'default' | account name
   started_at: number | null;
   finished_at: number | null;
   created_at: number;
@@ -73,6 +74,7 @@ export class Db {
       'ALTER TABLE cards ADD COLUMN started_at INTEGER',
       'ALTER TABLE cards ADD COLUMN finished_at INTEGER',
       "ALTER TABLE cards ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'",
+      "ALTER TABLE cards ADD COLUMN account TEXT NOT NULL DEFAULT 'auto'",
     ]) {
       try {
         this.db.exec(ddl);
@@ -89,6 +91,7 @@ export class Db {
     model?: string;
     effort?: string;
     kind?: string;
+    account?: string;
   }): Card {
     const now = Date.now();
     const card: Card = {
@@ -106,6 +109,7 @@ export class Db {
       model: input.model ?? null,
       effort: input.effort ?? null,
       kind: input.kind ?? 'task',
+      account: input.account ?? 'auto',
       started_at: null,
       finished_at: null,
       created_at: now,
@@ -113,8 +117,8 @@ export class Db {
     };
     this.db
       .prepare(
-        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, kind, created_at, updated_at)
-         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @kind, @created_at, @updated_at)`
+        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, kind, account, created_at, updated_at)
+         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @kind, @account, @created_at, @updated_at)`
       )
       .run(card);
     return card;
@@ -131,7 +135,7 @@ export class Db {
   updateCard(id: string, fields: Partial<Card>): Card | undefined {
     const allowed = [
       'status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd',
-      'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at',
+      'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at', 'account',
     ];
     const keys = Object.keys(fields).filter((k) => allowed.includes(k));
     if (keys.length === 0) return this.getCard(id);

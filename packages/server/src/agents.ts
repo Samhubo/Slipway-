@@ -6,6 +6,7 @@ import { WorktreeManager } from './worktrees.js';
 import { CheckpointManager } from './checkpoints.js';
 import { summarizeDiff } from './review.js';
 import { loadVerifyConfig, runVerify } from './verify.js';
+import { accountConfigDir, pickLeastLoaded } from './accounts.js';
 
 type Emit = (type: string, payload: unknown) => void;
 
@@ -70,6 +71,13 @@ export class SessionManager {
         }
         cwd = card.worktree!;
       }
+      // Resolve 'auto' to the logged-in account with the most 5h headroom, then
+      // pin the choice so resumed sessions stay on the account that owns them.
+      if (!card.account || card.account === 'auto') {
+        const picked = await pickLeastLoaded();
+        card = this.updateCard(card.id, { account: picked.name })!;
+        emit('account', { account: picked.name });
+      }
       this.updateCard(card.id, { status: 'running', started_at: Date.now(), finished_at: null });
 
       // Spec cards only talk and read — no verify pipeline, no summary.
@@ -122,10 +130,14 @@ export class SessionManager {
 
   /** One SDK session (or resumed continuation). Returns true if it errored. */
   private async runOnce(card: Card, prompt: string, cwd: string, abort: AbortController, emit: Emit): Promise<boolean> {
+    const configDir = accountConfigDir(card.account);
     const session = query({
       prompt,
       options: {
         cwd,
+        ...(configDir
+          ? { env: { ...(process.env as Record<string, string>), CLAUDE_CONFIG_DIR: configDir } }
+          : {}),
         // The claude_code preset injects environment context (cwd, platform,
         // git status) — without it agents guess absolute paths.
         systemPrompt: { type: 'preset', preset: 'claude_code' },

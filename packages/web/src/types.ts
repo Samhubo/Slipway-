@@ -12,6 +12,7 @@ export interface Card {
   model: string | null;
   effort: string | null;
   kind: string;
+  account: string;
   started_at: number | null;
   finished_at: number | null;
   created_at: number;
@@ -44,6 +45,13 @@ export interface PermissionRequest {
   toolName: string;
   input: unknown;
   createdAt: number;
+}
+
+export interface Account {
+  name: string;
+  configDir: string | null;
+  loggedIn: boolean;
+  usage: UsageData | null;
 }
 
 export interface ModelOption {

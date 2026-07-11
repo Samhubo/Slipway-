@@ -21,7 +21,7 @@ interface RawLimit {
   scope?: { model?: { display_name?: string } } | null;
 }
 
-let cache: { at: number; data: UsageData | null } = { at: 0, data: null };
+const caches = new Map<string, { at: number; data: UsageData | null }>();
 
 function labelFor(limit: RawLimit): string {
   if (limit.kind === 'session') return 'Session (5h)';
@@ -34,10 +34,12 @@ function labelFor(limit: RawLimit): string {
 /** Subscription utilization from the same OAuth endpoint Claude Code's /usage
  *  reads, so the percentages match what Claude Code itself would show.
  *  Returns null when there is no OAuth login (e.g. plain API key). */
-export async function getUsage(): Promise<UsageData | null> {
-  if (Date.now() - cache.at < 60_000) return cache.data;
+export async function getUsageFor(credentialsPath: string): Promise<UsageData | null> {
+  const cached = caches.get(credentialsPath);
+  if (cached && Date.now() - cached.at < 60_000) return cached.data;
+  let data: UsageData | null = null;
   try {
-    const creds = JSON.parse(readFileSync(join(homedir(), '.claude', '.credentials.json'), 'utf8'));
+    const creds = JSON.parse(readFileSync(credentialsPath, 'utf8'));
     const oauth = creds.claudeAiOauth ?? creds;
     if (!oauth.accessToken) throw new Error('no oauth token');
     const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
@@ -57,9 +59,14 @@ export async function getUsage(): Promise<UsageData | null> {
         percent: l.percent!,
         resetsAt: l.resets_at ?? null,
       }));
-    cache = { at: Date.now(), data: { subscription: oauth.subscriptionType ?? null, limits } };
+    data = { subscription: oauth.subscriptionType ?? null, limits };
   } catch {
-    cache = { at: Date.now(), data: null };
+    data = null;
   }
-  return cache.data;
+  caches.set(credentialsPath, { at: Date.now(), data });
+  return data;
+}
+
+export function getUsage(): Promise<UsageData | null> {
+  return getUsageFor(join(homedir(), '.claude', '.credentials.json'));
 }

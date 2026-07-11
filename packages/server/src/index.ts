@@ -13,6 +13,7 @@ import { CheckpointManager } from './checkpoints.js';
 import { startPreviewProxy } from './preview.js';
 import { getUsage } from './usage.js';
 import { getModels } from './models.js';
+import { listAccounts, createAccount, deleteAccount, openLoginTerminal } from './accounts.js';
 import { readFileSync, existsSync as fsExistsSync } from 'node:fs';
 
 export interface ServerOptions {
@@ -134,9 +135,10 @@ export async function startServer(
       model?: string;
       effort?: string;
       refine?: boolean;
+      account?: string;
     };
   }>('/api/cards', async (req, reply) => {
-    const { title, prompt, permissionMode, model, effort, refine } = req.body ?? {};
+    const { title, prompt, permissionMode, model, effort, refine, account } = req.body ?? {};
     if (!prompt?.trim()) return reply.code(400).send({ error: 'prompt is required' });
     const idea = prompt.trim();
     const card = db.createCard({
@@ -146,6 +148,7 @@ export async function startServer(
       model: model || undefined,
       effort: effort || undefined,
       kind: refine ? 'spec' : 'task',
+      account: account || undefined,
     });
     hub.broadcast('card_update', card);
     return card;
@@ -154,6 +157,31 @@ export async function startServer(
   app.get('/api/usage', async () => (await getUsage()) ?? { subscription: null, limits: [] });
 
   app.get('/api/models', async () => getModels());
+
+  app.get('/api/accounts', async () => listAccounts());
+
+  app.post<{ Body: { name?: string } }>('/api/accounts', async (req, reply) => {
+    try {
+      return createAccount(req.body?.name?.trim() ?? '');
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { name: string } }>('/api/accounts/:name/terminal', async (req, reply) => {
+    const opened = openLoginTerminal(req.params.name);
+    if (!opened) return reply.code(500).send({ error: 'no terminal emulator found — run the command manually' });
+    return { ok: true };
+  });
+
+  app.delete<{ Params: { name: string } }>('/api/accounts/:name', async (req, reply) => {
+    try {
+      deleteAccount(req.params.name);
+      return { ok: true };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
 
   app.delete<{ Params: { id: string } }>('/api/cards/:id', async (req, reply) => {
     const card = db.getCard(req.params.id);
