@@ -429,6 +429,23 @@ function EventItem({ event }: { event: EventRow }) {
   if (event.type === 'error') {
     return <div className="text-sm text-red-400">✖ {payload.message}</div>;
   }
+  if (event.type === 'verify_start') {
+    return <div className="text-xs text-zinc-500">⛵ vibe check running…</div>;
+  }
+  if (event.type === 'verify') {
+    return (
+      <div
+        className={`rounded-xl border p-4 ${
+          payload.ok ? 'border-emerald-700/50 bg-emerald-950/30' : 'border-red-700/50 bg-red-950/30'
+        }`}
+      >
+        <p className={`text-sm font-medium mb-2 ${payload.ok ? 'text-emerald-400' : 'text-red-400'}`}>
+          {payload.ok ? '✓ Vibe check passed' : '✖ Vibe check failed — sending back to agent'}
+        </p>
+        <pre className="text-xs text-zinc-400 whitespace-pre-wrap max-h-48 overflow-auto">{payload.report}</pre>
+      </div>
+    );
+  }
   if (event.type !== 'sdk') return null;
 
   const msg = payload;

@@ -5,10 +5,15 @@ import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
 import { WorktreeManager } from './worktrees.js';
 import { CheckpointManager } from './checkpoints.js';
 import { summarizeDiff } from './review.js';
+import { loadVerifyConfig, runVerify } from './verify.js';
+
+type Emit = (type: string, payload: unknown) => void;
 
 /** Runs one Claude Agent SDK session per card, streaming every SDK message
  *  into the event log and out to connected UIs. Cards in a git repo get an
- *  isolated worktree so any number can run in parallel. */
+ *  isolated worktree so any number can run in parallel. After each session the
+ *  Vibe Check pipeline (if configured) verifies the result and feeds failures
+ *  back to the agent for a bounded number of retries. */
 export class SessionManager {
   private running = new Map<string, AbortController>();
 
@@ -35,7 +40,7 @@ export class SessionManager {
     const abort = new AbortController();
     this.running.set(card.id, abort);
 
-    const emit = (type: string, payload: unknown) => {
+    const emit: Emit = (type, payload) => {
       const row = this.db.addEvent(card.id, type, payload);
       this.hub.broadcast('event', row);
     };
@@ -56,45 +61,23 @@ export class SessionManager {
       }
       this.updateCard(card.id, { status: 'running' });
 
-      const session = query({
-        prompt: promptOverride ?? card.prompt,
-        options: {
-          cwd,
-          // The claude_code preset injects environment context (cwd, platform,
-          // git status) — without it agents guess absolute paths.
-          systemPrompt: { type: 'preset', preset: 'claude_code' },
-          permissionMode: card.permission_mode as PermissionMode,
-          settingSources: ['user', 'project'],
-          abortController: abort,
-          ...(card.session_id ? { resume: card.session_id } : {}),
-          canUseTool: async (toolName, input) => {
-            emit('permission_wait', { toolName });
-            const decision = await this.hub.requestPermission(card.id, toolName, input);
-            if (decision.behavior === 'allow') return { behavior: 'allow', updatedInput: input };
-            return { behavior: 'deny', message: decision.message ?? 'Denied by user in Slipway UI' };
-          },
-        },
-      });
+      const verifyConfig = loadVerifyConfig(this.projectDir);
+      const maxRetries = verifyConfig?.retries ?? 2;
+      let prompt = promptOverride ?? card.prompt;
+      let sessionFailed = false;
+      let verified = true;
 
-      let costUsd: number | null = null;
-      let failed = false;
-      let turn = 0;
-      for await (const message of session) {
-        emit('sdk', message);
-        if (message.type === 'system' && message.subtype === 'init') {
-          this.updateCard(card.id, { session_id: message.session_id });
-        }
-        // After each tool-result round-trip the agent's changes are on disk:
-        // snapshot them so the Timeline can restore to this exact moment.
-        if (message.type === 'user' && card.worktree) {
-          turn += 1;
-          const sha = await this.checkpoints.snapshot(card.worktree, `${card.title} · turn ${turn}`).catch(() => null);
-          if (sha) emit('checkpoint', { sha, label: `turn ${turn}` });
-        }
-        if (message.type === 'result') {
-          costUsd = 'total_cost_usd' in message ? message.total_cost_usd : null;
-          failed = message.subtype !== 'success';
-        }
+      for (let attempt = 0; ; attempt++) {
+        card = this.db.getCard(card.id)!;
+        sessionFailed = await this.runOnce(card, prompt, cwd, abort, emit);
+        if (sessionFailed || abort.signal.aborted || !verifyConfig) break;
+
+        emit('verify_start', { attempt });
+        const result = await runVerify(verifyConfig, cwd, this.projectDir, card.id);
+        emit('verify', { ok: result.ok, report: result.report, attempt });
+        verified = result.ok;
+        if (result.ok || attempt >= maxRetries) break;
+        prompt = `Automatic verification of your changes failed. Fix the issues below, then stop.\n\n${result.report}`;
       }
 
       if (card.worktree) {
@@ -105,13 +88,11 @@ export class SessionManager {
         ? await branchDiff(card.worktree, card.base_branch!)
         : await workingTreeDiff(cwd);
       emit('diff', { diff });
-      this.updateCard(card.id, {
-        status: failed ? 'failed' : 'review',
-        cost_usd: (this.db.getCard(card.id)?.cost_usd ?? 0) + (costUsd ?? 0),
-      });
+      this.updateCard(card.id, { status: sessionFailed ? 'failed' : 'review' });
 
-      if (!failed && diff.trim()) {
-        void summarizeDiff(this.projectDir, card.title, diff).then((summary) => {
+      if (!sessionFailed && diff.trim()) {
+        const title = verified ? card.title : `${card.title} (verification still failing)`;
+        void summarizeDiff(this.projectDir, title, diff).then((summary) => {
           if (summary) this.updateCard(card.id, { summary });
         });
       }
@@ -122,6 +103,53 @@ export class SessionManager {
     } finally {
       this.running.delete(card.id);
     }
+  }
+
+  /** One SDK session (or resumed continuation). Returns true if it errored. */
+  private async runOnce(card: Card, prompt: string, cwd: string, abort: AbortController, emit: Emit): Promise<boolean> {
+    const session = query({
+      prompt,
+      options: {
+        cwd,
+        // The claude_code preset injects environment context (cwd, platform,
+        // git status) — without it agents guess absolute paths.
+        systemPrompt: { type: 'preset', preset: 'claude_code' },
+        permissionMode: card.permission_mode as PermissionMode,
+        settingSources: ['user', 'project'],
+        abortController: abort,
+        ...(card.session_id ? { resume: card.session_id } : {}),
+        canUseTool: async (toolName, input) => {
+          emit('permission_wait', { toolName });
+          const decision = await this.hub.requestPermission(card.id, toolName, input);
+          if (decision.behavior === 'allow') return { behavior: 'allow', updatedInput: input };
+          return { behavior: 'deny', message: decision.message ?? 'Denied by user in Slipway UI' };
+        },
+      },
+    });
+
+    let failed = false;
+    let turn = 0;
+    for await (const message of session) {
+      emit('sdk', message);
+      if (message.type === 'system' && message.subtype === 'init') {
+        this.updateCard(card.id, { session_id: message.session_id });
+      }
+      // After each tool-result round-trip the agent's changes are on disk:
+      // snapshot them so the Timeline can restore to this exact moment.
+      if (message.type === 'user' && card.worktree) {
+        turn += 1;
+        const sha = await this.checkpoints.snapshot(card.worktree, `${card.title} · turn ${turn}`).catch(() => null);
+        if (sha) emit('checkpoint', { sha, label: `turn ${turn}` });
+      }
+      if (message.type === 'result') {
+        failed = message.subtype !== 'success';
+        const cost = 'total_cost_usd' in message ? message.total_cost_usd : null;
+        if (cost != null) {
+          this.updateCard(card.id, { cost_usd: (this.db.getCard(card.id)?.cost_usd ?? 0) + cost });
+        }
+      }
+    }
+    return failed;
   }
 
   private updateCard(id: string, fields: Partial<Card>) {
