@@ -11,10 +11,15 @@ const STATUS_STYLES: Record<CardStatus, string> = {
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
     ...init,
+    // Only claim a JSON body when there is one: Fastify 400s on an empty
+    // body with a JSON content-type.
+    ...(init?.body ? { headers: { 'Content-Type': 'application/json' } } : {}),
   });
-  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? res.statusText);
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new Error(data?.error ?? data?.message ?? res.statusText);
+  }
   return res.json();
 }
 
