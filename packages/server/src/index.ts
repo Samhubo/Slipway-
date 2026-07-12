@@ -212,6 +212,14 @@ export async function startServer(
     if (effort !== undefined) fields.effort = effort || null;
     if (account !== undefined) fields.account = account || 'auto';
     if (permissionMode !== undefined) fields.permission_mode = permissionMode || 'bypassPermissions';
+    // A resumed session is pinned to the model/account it was created with, so
+    // switching either would silently keep the old one (e.g. re-running a Fable
+    // card on Opus still hits the Fable limit). Drop the session so the next
+    // run starts fresh on the new model — the worktree and its files are kept,
+    // so the agent picks up from the partial work already on disk.
+    const modelChanged = model !== undefined && (model || null) !== card.model;
+    const accountChanged = account !== undefined && (account || 'auto') !== card.account;
+    if (modelChanged || accountChanged) fields.session_id = null;
     const updated = db.updateCard(card.id, fields);
     hub.broadcast('card_update', updated);
     return updated;

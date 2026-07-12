@@ -307,7 +307,11 @@ function ModelPicker({ card, models, accounts }: { card: Card; models: ModelOpti
           ))}
         </select>
       )}
-      <button onClick={() => setOpen(false)} className="text-xs text-zinc-500 hover:text-zinc-200 px-1" title="Done">
+      <button
+        onClick={() => setOpen(false)}
+        className="text-xs text-zinc-500 hover:text-zinc-200 px-1"
+        title="Changing the model starts a fresh run on the new model (keeps the files already written). Then click Run."
+      >
         ✓
       </button>
     </div>
