@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { Db } from './db.js';
 import { Hub } from './hub.js';
 import { SessionManager } from './agents.js';
-import { WorktreeManager } from './worktrees.js';
+import { WorktreeManager, MergeConflictError, conflictResolvePrompt } from './worktrees.js';
 import { workingTreeDiff, branchDiff, isGitRepo, git } from './git.js';
 import { CheckpointManager } from './checkpoints.js';
 import { startPreviewProxy } from './preview.js';
@@ -271,6 +271,15 @@ export async function startServer(
     try {
       await worktrees.accept(card);
     } catch (err) {
+      // Base branch moved under this card (parallel cards touching the same
+      // files): hand the conflict to the card's own agent, which merges the
+      // base and resolves the markers, then the card returns to Review.
+      if (err instanceof MergeConflictError) {
+        const row = db.addEvent(card.id, 'conflict', { base: err.base, files: err.files });
+        hub.broadcast('event', row);
+        void sessions.start(card, conflictResolvePrompt(err));
+        return db.getCard(card.id) ?? card;
+      }
       return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
     }
     const updated = db.updateCard(card.id, { status: 'done', worktree: null, branch: null });

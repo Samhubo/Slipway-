@@ -906,6 +906,20 @@ function EventItem({ event }: { event: EventRow }) {
       </div>
     );
   }
+  if (event.type === 'conflict') {
+    return (
+      <div className="rounded-xl border border-amber-700/50 bg-amber-950/30 p-4">
+        <p className="text-sm font-medium text-amber-400 mb-1">
+          ⚔️ Merge conflict with {payload.base ?? 'the base branch'} — agent is resolving it
+        </p>
+        <p className="text-xs text-zinc-400">
+          Newer changes landed on {payload.base ?? 'the base branch'} after this card started
+          {payload.files?.length ? <> — conflicting files: {payload.files.join(', ')}</> : null}.
+          The card will return to Review once the conflicts are resolved.
+        </p>
+      </div>
+    );
+  }
   if (event.type === 'auto_accept') {
     return <div className="text-xs text-emerald-400">🚀 autopilot merged this card into the base branch</div>;
   }

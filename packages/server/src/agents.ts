@@ -2,7 +2,7 @@ import { query, type PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import type { Db, Card } from './db.js';
 import type { Hub } from './hub.js';
 import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
-import { WorktreeManager } from './worktrees.js';
+import { WorktreeManager, MergeConflictError, conflictResolvePrompt } from './worktrees.js';
 import { CheckpointManager } from './checkpoints.js';
 import { summarizeDiff, reviewDiff, type ReviewVerdict } from './review.js';
 import { loadVerifyConfig, runVerify, reviewerEnabled } from './verify.js';
@@ -190,6 +190,13 @@ export class SessionManager {
       this.updateCard(card.id, { status: 'done', worktree: null, branch: null });
       emit('auto_accept', { ok: true });
     } catch (err) {
+      // Conflict with newer base commits: let the card's agent resolve it
+      // (bounded by the same retry budget as reviewer rejections).
+      if (err instanceof MergeConflictError && card.auto_retries < 2) {
+        this.updateCard(card.id, { auto_retries: card.auto_retries + 1 });
+        emit('conflict', { base: err.base, files: err.files });
+        return conflictResolvePrompt(err);
+      }
       emit('error', { message: `Autopilot could not merge: ${err instanceof Error ? err.message : err}` });
       return null; // stays in Review with its diff intact
     }

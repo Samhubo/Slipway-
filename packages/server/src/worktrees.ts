@@ -5,6 +5,34 @@ import type { Card } from './db.js';
 
 const GIT_ID = ['-c', 'user.email=slipway@localhost', '-c', 'user.name=Slipway'];
 
+/** The base branch gained commits that textually conflict with the card's
+ *  branch — happens when parallel cards touch the same files. */
+export class MergeConflictError extends Error {
+  constructor(
+    public base: string,
+    public files: string[]
+  ) {
+    super(
+      `This card's changes conflict with newer commits on '${base}'` +
+        (files.length ? ` in: ${files.join(', ')}` : '')
+    );
+  }
+}
+
+/** Instruction for the card's own agent to bring its branch up to date. The
+ *  -c identity flags matter: the machine may have no global git identity. */
+export function conflictResolvePrompt(err: MergeConflictError): string {
+  const id = GIT_ID.join(' ');
+  return [
+    `Your changes could not be merged: the base branch '${err.base}' has newer commits that conflict with yours` +
+      (err.files.length ? ` (conflicting files: ${err.files.join(', ')})` : '') +
+      '.',
+    '',
+    `In your working directory, run \`git ${id} merge --no-edit ${err.base}\`, then resolve every conflict marker so that BOTH your changes and the newer ${err.base} changes keep working together. Finish with \`git add -A && git ${id} commit --no-edit\` to complete the merge, verify the project still builds/runs, then stop.`,
+    'Do not change anything unrelated to the conflicts.',
+  ].join('\n');
+}
+
 /** One git worktree + branch per card so agents run isolated and in parallel. */
 export class WorktreeManager {
   constructor(private projectDir: string) {}
@@ -37,6 +65,21 @@ export class WorktreeManager {
     }
     const dirty = (await git(this.projectDir, ['status', '--porcelain'])).trim();
     if (dirty) throw new Error('Project working tree has uncommitted changes; commit or stash them before accepting');
+    // Parallel cards branch from the same commit, so the base may have moved
+    // since this card started. Sync the card's branch first: a clean merge
+    // here guarantees the squash below applies; a conflict is thrown as a
+    // MergeConflictError so the caller can hand it back to the agent.
+    const base = card.base_branch ?? 'main';
+    try {
+      await git(card.worktree, [...GIT_ID, 'merge', '--no-edit', base]);
+    } catch {
+      const files = (await git(card.worktree, ['diff', '--name-only', '--diff-filter=U']))
+        .split('\n')
+        .map((f) => f.trim())
+        .filter(Boolean);
+      await git(card.worktree, ['merge', '--abort']).catch(() => {});
+      throw new MergeConflictError(base, files);
+    }
     try {
       await git(this.projectDir, [...GIT_ID, 'merge', '--squash', card.branch]);
       const staged = (await git(this.projectDir, ['diff', '--cached', '--name-only'])).trim();
