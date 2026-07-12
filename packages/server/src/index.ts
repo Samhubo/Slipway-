@@ -197,6 +197,26 @@ export async function startServer(
     }
   });
 
+  // Change a card's dispatch settings (model, effort, account, permission
+  // mode) between runs — e.g. re-run a Fable card on Opus when quota runs out.
+  app.patch<{
+    Params: { id: string };
+    Body: { model?: string; effort?: string; account?: string; permissionMode?: string };
+  }>('/api/cards/:id', async (req, reply) => {
+    const card = db.getCard(req.params.id);
+    if (!card) return reply.code(404).send({ error: 'card not found' });
+    if (sessions.isRunning(card.id)) return reply.code(409).send({ error: 'stop the running session first' });
+    const { model, effort, account, permissionMode } = req.body ?? {};
+    const fields: Record<string, string | null> = {};
+    if (model !== undefined) fields.model = model || null;
+    if (effort !== undefined) fields.effort = effort || null;
+    if (account !== undefined) fields.account = account || 'auto';
+    if (permissionMode !== undefined) fields.permission_mode = permissionMode || 'bypassPermissions';
+    const updated = db.updateCard(card.id, fields);
+    hub.broadcast('card_update', updated);
+    return updated;
+  });
+
   app.delete<{ Params: { id: string } }>('/api/cards/:id', async (req, reply) => {
     const card = db.getCard(req.params.id);
     if (!card) return reply.code(404).send({ error: 'card not found' });

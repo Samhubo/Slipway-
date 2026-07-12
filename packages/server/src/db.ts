@@ -149,7 +149,7 @@ export class Db {
 
   updateCard(id: string, fields: Partial<Card>): Card | undefined {
     const allowed = [
-      'status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd',
+      'status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd', 'permission_mode',
       'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at', 'account', 'auto_retries',
     ];
     const keys = Object.keys(fields).filter((k) => allowed.includes(k));

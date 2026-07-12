@@ -223,6 +223,8 @@ export default function App() {
             permissions={permissions.filter((p) => p.cardId === selected.id)}
             onBack={() => setSelectedId(null)}
             typicalMs={typicalDuration(cards)}
+            models={models}
+            accounts={accounts}
           />
         ) : showPreview && previewUrl ? (
           <iframe src={previewUrl} className="w-full h-full border-0 bg-white" title="Preview" />
@@ -236,6 +238,81 @@ export default function App() {
 
 const SELECT_CLS =
   'flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-1.5 py-1 text-xs text-zinc-300 focus:outline-none';
+
+/** Inline model/effort/account switch on a card's header. Lets you re-run a
+ *  card on a different model — e.g. move a Fable card to Opus when Fable's
+ *  weekly quota is exhausted. Disabled while the card is running. */
+function ModelPicker({ card, models, accounts }: { card: Card; models: ModelOption[]; accounts: Account[] }) {
+  const [open, setOpen] = useState(false);
+  const running = card.status === 'running';
+  const patch = (body: Record<string, string>) =>
+    api(`/api/cards/${card.id}`, { method: 'PATCH', body: JSON.stringify(body) }).catch((err) => alert(err.message));
+
+  const info = models.find((m) => m.value === card.model);
+  const effortLevels = !card.model || !info ? ALL_EFFORTS : info.effortLevels;
+  const loggedIn = accounts.filter((a) => a.loggedIn);
+  const label =
+    [card.model || 'default', card.effort, card.account !== 'default' && card.account !== 'auto' ? `@${card.account}` : null]
+      .filter(Boolean)
+      .join(' · ');
+
+  if (!open) {
+    return (
+      <button
+        onClick={() => !running && setOpen(true)}
+        disabled={running}
+        title={running ? 'Stop the session to change the model' : 'Change model / effort / account, then re-run'}
+        className="text-xs text-zinc-500 hover:text-zinc-200 border border-zinc-800 hover:border-zinc-600 rounded-lg px-2 py-1 disabled:opacity-40 disabled:cursor-default"
+      >
+        {label} ✎
+      </button>
+    );
+  }
+  return (
+    <div className="flex items-center gap-1">
+      <select
+        value={card.model ?? ''}
+        onChange={(e) => patch({ model: e.target.value })}
+        className={SELECT_CLS}
+        title="Model"
+      >
+        <option value="">Default model</option>
+        {models
+          .filter((m) => m.value !== 'default')
+          .map((m) => (
+            <option key={m.value} value={m.value} title={m.description}>
+              {m.label}
+            </option>
+          ))}
+      </select>
+      <select
+        value={effortLevels === null ? '' : card.effort ?? ''}
+        onChange={(e) => patch({ effort: e.target.value })}
+        disabled={effortLevels === null}
+        className={`${SELECT_CLS} disabled:opacity-40`}
+        title={effortLevels === null ? 'This model has no effort control' : 'Effort'}
+      >
+        <option value="">Default effort</option>
+        {(effortLevels ?? []).map((l) => (
+          <option key={l} value={l}>
+            {l[0].toUpperCase() + l.slice(1)}
+          </option>
+        ))}
+      </select>
+      {loggedIn.length > 1 && (
+        <select value={card.account} onChange={(e) => patch({ account: e.target.value })} className={SELECT_CLS} title="Account">
+          <option value="auto">Auto</option>
+          {loggedIn.map((a) => (
+            <option key={a.name} value={a.name}>{a.name}</option>
+          ))}
+        </select>
+      )}
+      <button onClick={() => setOpen(false)} className="text-xs text-zinc-500 hover:text-zinc-200 px-1" title="Done">
+        ✓
+      </button>
+    </div>
+  );
+}
 
 function NewCardForm({
   models,
@@ -689,12 +766,16 @@ function SessionView({
   permissions,
   onBack,
   typicalMs,
+  models,
+  accounts,
 }: {
   card: Card;
   events: EventRow[];
   permissions: PermissionRequest[];
   onBack: () => void;
   typicalMs: number | null;
+  models: ModelOption[];
+  accounts: Account[];
 }) {
   const feedRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -731,13 +812,7 @@ function SessionView({
         <div className="flex items-center gap-2 shrink-0">
           {card.status === 'review' && <ReviewActions card={card} />}
           <Timing card={card} typicalMs={typicalMs} />
-          {(card.model || card.effort || (card.account && card.account !== 'default')) && (
-            <span className="text-xs text-zinc-600">
-              {[card.model, card.effort, card.account !== 'default' && card.account !== 'auto' ? `@${card.account}` : null]
-                .filter(Boolean)
-                .join(' · ')}
-            </span>
-          )}
+          <ModelPicker card={card} models={models} accounts={accounts} />
           {card.cost_usd != null && (
             <span className="text-xs text-zinc-500">${card.cost_usd.toFixed(4)}</span>
           )}
