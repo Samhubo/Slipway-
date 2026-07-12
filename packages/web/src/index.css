@@ -1,5 +1,64 @@
 @import 'tailwindcss';
 
+/* Shipwright's console — drafting ink + instrument brass.
+   Status is read by position and label first, colour second, so the signal
+   hues are deliberately desaturated. No gradients anywhere. */
+@theme {
+  --color-ink: #10141a; /* app ground */
+  --color-panel: #161b22; /* raised surfaces: cards, rails */
+  --color-well: #0c1015; /* sunk surfaces: inputs, code */
+  --color-line: #232b36; /* hairline rules */
+  --color-line-strong: #364150;
+
+  --color-fg: #d8dee6;
+  --color-fg-dim: #8b96a4;
+  --color-fg-faint: #5c6675;
+
+  --color-brass: #c6883f; /* the single accent */
+  --color-brass-bright: #d99a4e;
+
+  --color-signal-backlog: #6b7688; /* on the ways, waiting */
+  --color-signal-running: #4a90a4; /* underway */
+  --color-signal-review: #c6883f; /* hold for inspection */
+  --color-signal-done: #5f9e6e; /* launched */
+  --color-signal-failed: #b5544a; /* fault */
+
+  --font-display: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', monospace;
+}
+
 body {
-  @apply bg-zinc-950 text-zinc-200 antialiased;
+  @apply bg-ink text-fg antialiased;
+  font-family: var(--font-sans);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-brass) 35%, transparent);
+}
+
+/* One restrained motion: the keel line of a card that is underway. */
+@keyframes underway {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.underway {
+  animation: underway 2.4s ease-in-out infinite;
+}
+
+/* Quiet, precise scrollbars — part of the instrument feel. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .underway {
+    animation: none;
+  }
 }

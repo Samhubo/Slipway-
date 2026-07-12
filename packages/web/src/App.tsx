@@ -38,13 +38,87 @@ function typicalDuration(cards: Card[]): number | null {
   return durations[Math.floor(durations.length / 2)];
 }
 
-const STATUS_STYLES: Record<CardStatus, string> = {
-  backlog: 'bg-zinc-700 text-zinc-200',
-  running: 'bg-blue-600 text-white animate-pulse',
-  review: 'bg-amber-500 text-black',
-  done: 'bg-emerald-600 text-white',
-  failed: 'bg-red-600 text-white',
+// Status is a station along the ways. Colour comes from a CSS var so the value
+// can drive both a keel line (border) and a label without Tailwind purging.
+const SIGNAL: Record<CardStatus, string> = {
+  backlog: 'var(--color-signal-backlog)',
+  running: 'var(--color-signal-running)',
+  review: 'var(--color-signal-review)',
+  done: 'var(--color-signal-done)',
+  failed: 'var(--color-signal-failed)',
 };
+
+// Reusable class fragments — one crisp radius, flat fills, hairline borders.
+const R = 'rounded-[3px]';
+const BTN = `inline-flex items-center justify-center gap-1.5 ${R} px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brass disabled:opacity-40 disabled:pointer-events-none`;
+const BTN_PRIMARY = `${BTN} bg-brass text-ink hover:bg-brass-bright`;
+const BTN_SECONDARY = `${BTN} border border-line bg-panel text-fg hover:border-line-strong`;
+const BTN_QUIET = `${BTN} text-fg-dim hover:text-fg hover:bg-panel`;
+const FIELD = `${R} bg-well border border-line px-3 py-2 text-sm text-fg placeholder-fg-faint focus:outline-none focus:border-brass`;
+const SELECT_CLS = `flex-1 min-w-0 ${R} bg-well border border-line px-2 py-1 text-xs text-fg-dim focus:outline-none focus:border-brass`;
+const LABEL = 'font-mono text-[10px] uppercase tracking-[0.18em] text-fg-faint';
+
+// A small, consistent vector set replaces every emoji. currentColor throughout.
+const ICONS: Record<string, React.ReactNode> = {
+  waterline: (
+    <>
+      <path d="M2 5.5h12" />
+      <path d="M2 10c2 1.6 4 1.6 6 0s4-1.6 6 0" />
+    </>
+  ),
+  back: <path d="M9.5 3.5 5 8l4.5 4.5M5 8h7" />,
+  close: <path d="M4 4l8 8M12 4l-8 8" />,
+  trash: <path d="M3 4.5h10M6.2 4.5V3h3.6v1.5M4.8 4.5l.6 8.5h5.2l.6-8.5" />,
+  add: <path d="M8 3.2v9.6M3.2 8h9.6" />,
+  pencil: <path d="M3 11l6.5-6.5 2 2L5 13l-2.5.5z" />,
+  check: <path d="M3 8.4 6.4 12 13 4.5" />,
+  play: <path d="M5 3.2v9.6L13 8z" fill="currentColor" stroke="none" />,
+  stop: <rect x="4" y="4" width="8" height="8" rx="0.5" fill="currentColor" stroke="none" />,
+};
+
+function Icon({ name, className = '' }: { name: keyof typeof ICONS | string; className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="1em"
+      height="1em"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      {ICONS[name]}
+    </svg>
+  );
+}
+
+/** Uppercase mono station label with a small signal swatch — no pill, no emoji. */
+function StatusTag({ status, className = '' }: { status: CardStatus; className?: string }) {
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.16em] ${className}`}
+      style={{ color: SIGNAL[status] }}
+    >
+      <span
+        className={`h-[7px] w-[7px] shrink-0 ${status === 'running' ? 'underway' : ''}`}
+        style={{ background: SIGNAL[status] }}
+      />
+      {status}
+    </span>
+  );
+}
+
+/** Small mono tag for card traits (spec / auto) — encodes a real property. */
+function Tag({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-fg-faint border border-line px-1 py-px rounded-[2px]">
+      {children}
+    </span>
+  );
+}
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -112,16 +186,16 @@ export default function App() {
           const prev = statusRef.current[msg.data.id];
           statusRef.current[msg.data.id] = msg.data.status;
           if (prev === 'running' && msg.data.status === 'review') {
-            notify('⛵ Ready for review', msg.data.title);
+            notify('Ready for review', msg.data.title);
           } else if (prev === 'running' && msg.data.status === 'failed') {
-            notify('⛵ Card failed', msg.data.title);
+            notify('Card failed', msg.data.title);
           }
           setCards((prev) => {
             const rest = prev.filter((c) => c.id !== msg.data.id);
             return [msg.data, ...rest].sort((a, b) => b.created_at - a.created_at);
           });
         } else if (msg.type === 'permission_request') {
-          notify('⛵ Agent is waiting for permission', `${msg.data.toolName} — click to review`);
+          notify('Agent is waiting for permission', `${msg.data.toolName} — click to review`);
           setPermissions((prev) =>
             prev.some((p) => p.id === msg.data.id) ? prev : [...prev, msg.data]
           );
@@ -149,36 +223,37 @@ export default function App() {
     };
   }, []);
 
-  const selectCard = useCallback(
-    (id: string) => {
-      setSelectedId(id);
-      api<EventRow[]>(`/api/cards/${id}/events`).then((rows) =>
-        setEvents((prev) => ({ ...prev, [id]: rows }))
-      );
-    },
-    []
-  );
+  const selectCard = useCallback((id: string) => {
+    setSelectedId(id);
+    api<EventRow[]>(`/api/cards/${id}/events`).then((rows) =>
+      setEvents((prev) => ({ ...prev, [id]: rows }))
+    );
+  }, []);
 
   const selected = cards.find((c) => c.id === selectedId) ?? null;
 
   return (
-    <div className="flex h-screen">
-      <aside className="w-80 shrink-0 border-r border-zinc-800 flex flex-col">
-        <header className="px-4 py-3 border-b border-zinc-800">
+    <div className="flex h-screen font-sans">
+      <aside className="w-80 shrink-0 border-r border-line flex flex-col bg-ink">
+        <header className="px-4 py-3.5 border-b border-line">
           <div className="flex items-center justify-between gap-2">
-            <h1 className="text-lg font-semibold tracking-tight">
-              ⛵ Slipway <span className="text-zinc-500 text-sm font-normal">/ {projectName}</span>
+            <h1 className="flex items-baseline gap-2 min-w-0">
+              <Icon name="waterline" className="text-brass text-[18px] translate-y-0.5 shrink-0" />
+              <span className="font-display font-bold text-[15px] tracking-[0.22em] text-fg">SLIPWAY</span>
+              {projectName && (
+                <span className="font-mono text-[11px] text-fg-faint truncate">/ {projectName}</span>
+              )}
             </h1>
             <RunAppButton />
           </div>
           {previewUrl && (
-            <div className="flex gap-1 mt-2">
+            <div className="flex mt-3 border border-line rounded-[3px] overflow-hidden w-max">
               <button
                 onClick={() => {
                   setShowPreview(false);
                   setSelectedId(null);
                 }}
-                className={`text-xs px-2.5 py-1 rounded-full ${!showPreview ? 'bg-zinc-700' : 'bg-zinc-900 text-zinc-500'}`}
+                className={`font-mono text-[10px] uppercase tracking-[0.14em] px-3 py-1 ${!showPreview ? 'bg-panel text-fg' : 'text-fg-faint hover:text-fg-dim'}`}
               >
                 Board
               </button>
@@ -187,33 +262,36 @@ export default function App() {
                   setShowPreview(true);
                   setSelectedId(null);
                 }}
-                className={`text-xs px-2.5 py-1 rounded-full ${showPreview ? 'bg-zinc-700' : 'bg-zinc-900 text-zinc-500'}`}
+                className={`font-mono text-[10px] uppercase tracking-[0.14em] px-3 py-1 border-l border-line ${showPreview ? 'bg-panel text-fg' : 'text-fg-faint hover:text-fg-dim'}`}
               >
-                Preview + Lens
+                Preview
               </button>
             </div>
           )}
         </header>
         <NewCardForm models={models} accounts={accounts} onCreated={(card) => selectCard(card.id)} />
-        <div className="flex-1 overflow-y-auto px-2 pb-4 space-y-1">
+        <div className="flex-1 overflow-y-auto py-1">
           {cards.map((card) => (
             <button
               key={card.id}
               onClick={() => selectCard(card.id)}
-              className={`w-full text-left px-3 py-2 rounded-lg hover:bg-zinc-900 ${
-                selectedId === card.id ? 'bg-zinc-900 ring-1 ring-zinc-700' : ''
+              className={`w-full text-left pl-3 pr-3 py-2 border-l-2 hover:bg-panel/60 transition-colors ${
+                selectedId === card.id ? 'bg-panel' : 'bg-transparent'
               }`}
+              style={{ borderLeftColor: SIGNAL[card.status] }}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-sm">{card.title}</span>
-                <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${STATUS_STYLES[card.status]}`}>
-                  {card.status}
-                </span>
+                <span className="truncate text-sm text-fg">{card.title}</span>
+              </div>
+              <div className="mt-1">
+                <StatusTag status={card.status} />
               </div>
             </button>
           ))}
           {cards.length === 0 && (
-            <p className="text-zinc-500 text-sm px-3 pt-4">No cards yet. Describe a task above.</p>
+            <p className="text-fg-faint text-sm px-3 pt-4 leading-relaxed">
+              No work orders yet. Describe a task above to lay the first hull.
+            </p>
           )}
         </div>
         <AccountsPanel accounts={accounts} onChanged={loadAccounts} />
@@ -238,9 +316,6 @@ export default function App() {
     </div>
   );
 }
-
-const SELECT_CLS =
-  'flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-1.5 py-1 text-xs text-zinc-300 focus:outline-none';
 
 interface RunInfo {
   command: string | null;
@@ -283,40 +358,35 @@ function RunAppButton() {
       <button
         onClick={() => setOpen((v) => !v)}
         title="How to start the program built in this project"
-        className="text-xs px-2.5 py-1 rounded-full bg-emerald-700 hover:bg-emerald-600 font-medium shrink-0"
+        className={`${BTN_SECONDARY} px-2.5 py-1 text-xs shrink-0`}
       >
-        ▶ Run app
+        <Icon name="play" className="text-brass text-[10px]" />
+        Run
       </button>
       {open && (
-        <div className="absolute right-0 top-8 z-20 w-80 rounded-xl border border-zinc-700 bg-zinc-900 shadow-xl p-3 space-y-2">
-          <p className="text-xs text-zinc-400">How to start this program</p>
+        <div className="absolute right-0 top-9 z-20 w-80 rounded-[3px] border border-line-strong bg-panel p-3 space-y-2">
+          <p className={LABEL}>How to start this program</p>
           {info?.command ? (
             <>
-              <code className="block text-xs bg-black/50 rounded-lg px-2 py-1.5 text-emerald-300 whitespace-pre-wrap break-all">
+              <code className="block font-mono text-xs bg-well border border-line rounded-[3px] px-2 py-1.5 text-brass whitespace-pre-wrap break-all">
                 cd {info.cwd}
                 {'\n'}
                 {info.command}
               </code>
-              <p className="text-[11px] text-zinc-500">{info.note}</p>
+              <p className="text-[11px] text-fg-faint">{info.note}</p>
               <div className="flex gap-1.5 pt-1">
-                <button
-                  onClick={launch}
-                  className="flex-1 text-xs rounded-lg bg-emerald-700 hover:bg-emerald-600 px-2 py-1.5 font-medium"
-                >
+                <button onClick={launch} className={`${BTN_PRIMARY} flex-1 px-2 py-1.5 text-xs`}>
                   Open in terminal
                 </button>
-                <button
-                  onClick={copy}
-                  className="text-xs rounded-lg bg-zinc-800 hover:bg-zinc-700 px-2 py-1.5"
-                >
-                  {copied ? 'Copied ✓' : 'Copy'}
+                <button onClick={copy} className={`${BTN_SECONDARY} px-2 py-1.5 text-xs`}>
+                  {copied ? 'Copied' : 'Copy'}
                 </button>
               </div>
             </>
           ) : (
-            <p className="text-xs text-zinc-500">{info?.note ?? 'Detecting…'}</p>
+            <p className="text-xs text-fg-faint">{info?.note ?? 'Detecting…'}</p>
           )}
-          {launchMsg && <p className="text-[11px] text-zinc-400 whitespace-pre-wrap">{launchMsg}</p>}
+          {launchMsg && <p className="text-[11px] text-fg-dim whitespace-pre-wrap">{launchMsg}</p>}
         </div>
       )}
     </div>
@@ -346,20 +416,16 @@ function ModelPicker({ card, models, accounts }: { card: Card; models: ModelOpti
         onClick={() => !running && setOpen(true)}
         disabled={running}
         title={running ? 'Stop the session to change the model' : 'Change model / effort / account, then re-run'}
-        className="text-xs text-zinc-500 hover:text-zinc-200 border border-zinc-800 hover:border-zinc-600 rounded-lg px-2 py-1 disabled:opacity-40 disabled:cursor-default"
+        className="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-dim hover:text-fg border border-line hover:border-line-strong rounded-[3px] px-2 py-1 disabled:opacity-40 disabled:cursor-default"
       >
-        {label} ✎
+        {label}
+        <Icon name="pencil" className="text-fg-faint" />
       </button>
     );
   }
   return (
     <div className="flex items-center gap-1">
-      <select
-        value={card.model ?? ''}
-        onChange={(e) => patch({ model: e.target.value })}
-        className={SELECT_CLS}
-        title="Model"
-      >
+      <select value={card.model ?? ''} onChange={(e) => patch({ model: e.target.value })} className={SELECT_CLS} title="Model">
         <option value="">Default model</option>
         {models
           .filter((m) => m.value !== 'default')
@@ -387,16 +453,18 @@ function ModelPicker({ card, models, accounts }: { card: Card; models: ModelOpti
         <select value={card.account} onChange={(e) => patch({ account: e.target.value })} className={SELECT_CLS} title="Account">
           <option value="auto">Auto</option>
           {loggedIn.map((a) => (
-            <option key={a.name} value={a.name}>{a.name}</option>
+            <option key={a.name} value={a.name}>
+              {a.name}
+            </option>
           ))}
         </select>
       )}
       <button
         onClick={() => setOpen(false)}
-        className="text-xs text-zinc-500 hover:text-zinc-200 px-1"
+        className="text-fg-dim hover:text-fg px-1"
         title="Changing the model starts a fresh run on the new model (keeps the files already written). Then click Run."
       >
-        ✓
+        <Icon name="check" />
       </button>
     </div>
   );
@@ -453,7 +521,8 @@ function NewCardForm({
   };
 
   return (
-    <div className="p-3 border-b border-zinc-800 space-y-2">
+    <div className="p-3 border-b border-line space-y-2.5">
+      <p className={LABEL}>New work order</p>
       <textarea
         value={prompt}
         onChange={(e) => setPrompt(e.target.value)}
@@ -462,20 +531,17 @@ function NewCardForm({
         }}
         placeholder="Describe a task for the agent…"
         rows={3}
-        className="w-full resize-none rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-sm placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+        className={`${FIELD} w-full resize-none`}
       />
       <div className="flex gap-1.5">
         <select value={mode} onChange={(e) => setMode(e.target.value)} className={SELECT_CLS} title="Permission mode">
           {MODES.map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
           ))}
         </select>
-        <select
-          value={model}
-          onChange={(e) => setModel(e.target.value)}
-          className={SELECT_CLS}
-          title={selectedInfo?.description || 'Model'}
-        >
+        <select value={model} onChange={(e) => setModel(e.target.value)} className={SELECT_CLS} title={selectedInfo?.description || 'Model'}>
           <option value="">Default model</option>
           {models
             .filter((m) => m.value !== 'default')
@@ -519,32 +585,22 @@ function NewCardForm({
           value={customModel}
           onChange={(e) => setCustomModel(e.target.value)}
           placeholder="exact model id, e.g. claude-opus-4-7 or claude-sonnet-4-6"
-          className="w-full rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-1.5 text-xs placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600 font-mono"
+          className={`${FIELD} w-full py-1.5 text-xs font-mono`}
         />
       )}
-      <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
-        <input
-          type="checkbox"
-          checked={refine}
-          onChange={(e) => setRefine(e.target.checked)}
-          className="accent-blue-600"
-        />
-        🎯 Spec Coach — clarify first, then generate a batch of small cards
+      <label className="flex items-start gap-2 text-xs text-fg-dim cursor-pointer select-none leading-snug">
+        <input type="checkbox" checked={refine} onChange={(e) => setRefine(e.target.checked)} className="accent-brass mt-0.5" />
+        <span>
+          <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-fg">Spec</span> — clarify first, then generate a batch of small cards
+        </span>
       </label>
-      <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
-        <input
-          type="checkbox"
-          checked={autopilot}
-          onChange={(e) => setAutopilot(e.target.checked)}
-          className="accent-blue-600"
-        />
-        🚀 Autopilot — reviewer agent gates each card; approved work merges itself
+      <label className="flex items-start gap-2 text-xs text-fg-dim cursor-pointer select-none leading-snug">
+        <input type="checkbox" checked={autopilot} onChange={(e) => setAutopilot(e.target.checked)} className="accent-brass mt-0.5" />
+        <span>
+          <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-fg">Autopilot</span> — reviewer gates each card; approved work merges itself
+        </span>
       </label>
-      <button
-        onClick={submit}
-        disabled={!prompt.trim() || busy}
-        className="w-full rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 py-1.5 text-sm font-medium"
-      >
+      <button onClick={submit} disabled={!prompt.trim() || busy} className={`${BTN_PRIMARY} w-full`}>
         {refine ? 'Start spec session' : 'Create card'}
       </button>
     </div>
@@ -552,16 +608,16 @@ function NewCardForm({
 }
 
 function UsageBar({ label, percent, resetsAt }: { label: string; percent: number; resetsAt: string | null }) {
-  const color = percent >= 90 ? 'bg-red-500' : percent >= 70 ? 'bg-amber-500' : 'bg-emerald-600';
+  const color = percent >= 90 ? 'var(--color-signal-failed)' : percent >= 70 ? 'var(--color-signal-review)' : 'var(--color-signal-done)';
   const resetIn = resetsAt ? fmtDur(new Date(resetsAt).getTime() - Date.now()) : null;
   return (
     <div title={resetIn ? `resets in ${resetIn}` : undefined}>
-      <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
+      <div className="flex justify-between font-mono text-[10px] text-fg-faint mb-1">
         <span className="truncate">{label}</span>
-        <span>{Math.round(percent)}%</span>
+        <span className="tabular-nums">{Math.round(percent)}%</span>
       </div>
-      <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-        <div className={`h-full ${color}`} style={{ width: `${Math.min(100, percent)}%` }} />
+      <div className="h-[3px] bg-well overflow-hidden">
+        <div className="h-full" style={{ width: `${Math.min(100, percent)}%`, background: color }} />
       </div>
     </div>
   );
@@ -602,11 +658,15 @@ function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged
 
   const multi = accounts.length > 1;
   return (
-    <div className="px-4 py-3 border-t border-zinc-800 space-y-3 max-h-72 overflow-y-auto">
+    <div className="px-4 py-3 border-t border-line space-y-3 max-h-72 overflow-y-auto">
       <div className="flex items-center justify-between">
-        <p className="text-[10px] uppercase tracking-wide text-zinc-500">Claude accounts</p>
-        <button onClick={() => setAdding(!adding)} className="text-[11px] text-blue-400 hover:text-blue-300">
-          {adding ? 'cancel' : '＋ add'}
+        <p className={LABEL}>Quota</p>
+        <button onClick={() => setAdding(!adding)} className="inline-flex items-center gap-1 text-[11px] text-brass hover:text-brass-bright">
+          {adding ? 'cancel' : (
+            <>
+              <Icon name="add" /> account
+            </>
+          )}
         </button>
       </div>
       {adding && (
@@ -617,13 +677,9 @@ function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged
             onChange={(e) => setNewName(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && addAccount()}
             placeholder="name, e.g. work"
-            className="flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-2 py-1 text-xs placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+            className={`${FIELD} flex-1 min-w-0 py-1 text-xs`}
           />
-          <button
-            onClick={addAccount}
-            disabled={!newName.trim()}
-            className="rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 px-2.5 text-xs font-medium"
-          >
+          <button onClick={addAccount} disabled={!newName.trim()} className={`${BTN_PRIMARY} px-2.5 py-1 text-xs`}>
             Log in
           </button>
         </div>
@@ -635,12 +691,12 @@ function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged
         return (
           <div key={account.name} className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-zinc-300 font-medium">
+              <span className="text-fg font-medium">
                 {account.name}
-                {account.usage?.subscription && <span className="text-zinc-500"> · {account.usage.subscription}</span>}
+                {account.usage?.subscription && <span className="text-fg-faint font-mono"> · {account.usage.subscription}</span>}
               </span>
               <span className="flex items-center gap-1.5">
-                {!account.loggedIn && <span className="text-amber-400">not logged in</span>}
+                {!account.loggedIn && <span className="text-signal-review font-mono text-[10px] uppercase tracking-wide">not logged in</span>}
                 {account.name !== 'default' && (
                   <button
                     onClick={() => {
@@ -648,9 +704,10 @@ function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged
                         api(`/api/accounts/${account.name}`, { method: 'DELETE' }).then(onChanged);
                       }
                     }}
-                    className="text-zinc-600 hover:text-red-400"
+                    className="text-fg-faint hover:text-signal-failed"
+                    title="Remove account"
                   >
-                    ✕
+                    <Icon name="close" />
                   </button>
                 )}
               </span>
@@ -662,58 +719,68 @@ function AccountsPanel({ accounts, onChanged }: { accounts: Account[]; onChanged
         );
       })}
       {pending && (
-        <div className="rounded-lg border border-blue-700/50 bg-blue-950/30 p-2.5 space-y-1.5">
-          <p className="text-[11px] text-blue-300">
-            A terminal should have opened for <b>{pending.name}</b>. Finish the login there — this panel updates
+        <div className="border-l-2 border-l-brass bg-panel p-2.5 space-y-1.5">
+          <p className="text-[11px] text-fg-dim leading-relaxed">
+            A terminal should have opened for <b className="text-fg">{pending.name}</b>. Finish the login there — this panel updates
             automatically. If no terminal appeared, run:
           </p>
-          <code className="block text-[10px] text-zinc-300 break-all select-all">{pending.command}</code>
+          <code className="block font-mono text-[10px] text-brass break-all select-all">{pending.command}</code>
         </div>
       )}
     </div>
   );
 }
 
-const COLUMNS: { title: string; statuses: CardStatus[] }[] = [
-  { title: 'Backlog', statuses: ['backlog', 'failed'] },
-  { title: 'Running', statuses: ['running'] },
-  { title: 'Review', statuses: ['review'] },
-  { title: 'Done', statuses: ['done'] },
+const COLUMNS: { title: string; hint: string; statuses: CardStatus[] }[] = [
+  { title: 'Backlog', hint: 'on the ways', statuses: ['backlog', 'failed'] },
+  { title: 'Running', hint: 'underway', statuses: ['running'] },
+  { title: 'Review', hint: 'inspection', statuses: ['review'] },
+  { title: 'Done', hint: 'launched', statuses: ['done'] },
 ];
 
 function Board({ cards, onSelect }: { cards: Card[]; onSelect: (id: string) => void }) {
+  const [dropCol, setDropCol] = useState<string | null>(null);
   return (
-    <div className="h-full grid grid-cols-4 gap-3 p-4 overflow-y-auto">
-      {COLUMNS.map((col) => (
-        <div
-          key={col.title}
-          className={`rounded-xl bg-zinc-900/50 border border-zinc-800 flex flex-col min-h-0 ${
-            col.title === 'Running' ? 'data-[drop=true]:ring-2 ring-blue-600' : ''
-          }`}
-          onDragOver={(e) => {
-            if (col.title === 'Running') e.preventDefault();
-          }}
-          onDrop={(e) => {
-            if (col.title !== 'Running') return;
-            const id = e.dataTransfer.getData('text/slipway-card');
-            if (id) api(`/api/cards/${id}/start`, { method: 'POST' }).catch((err) => alert(err.message));
-          }}
-        >
-          <h3 className="px-3 py-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">
-            {col.title}
-            {col.title === 'Running' && (
-              <span className="normal-case font-normal tracking-normal"> — drop a card to dispatch</span>
-            )}
-          </h3>
-          <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-2">
-            {cards
-              .filter((c) => col.statuses.includes(c.status))
-              .map((card) => (
-                <BoardCard key={card.id} card={card} onSelect={onSelect} />
-              ))}
+    <div className="h-full grid grid-cols-4 gap-px bg-line overflow-hidden">
+      {COLUMNS.map((col, i) => {
+        const isRunning = col.title === 'Running';
+        return (
+          <div
+            key={col.title}
+            className={`bg-ink flex flex-col min-h-0 ${isRunning && dropCol === col.title ? 'ring-1 ring-inset ring-brass' : ''}`}
+            onDragOver={(e) => {
+              if (isRunning) {
+                e.preventDefault();
+                setDropCol(col.title);
+              }
+            }}
+            onDragLeave={() => isRunning && setDropCol(null)}
+            onDrop={(e) => {
+              setDropCol(null);
+              if (!isRunning) return;
+              const id = e.dataTransfer.getData('text/slipway-card');
+              if (id) api(`/api/cards/${id}/start`, { method: 'POST' }).catch((err) => alert(err.message));
+            }}
+          >
+            <div className="px-3 py-2.5 border-b border-line flex items-baseline justify-between gap-2">
+              <h3 className="font-display font-semibold text-xs uppercase tracking-[0.18em] text-fg">
+                <span className="text-fg-faint font-mono font-normal mr-1.5">{i + 1}</span>
+                {col.title}
+              </h3>
+              <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-fg-faint">
+                {isRunning ? 'drop to dispatch' : col.hint}
+              </span>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 space-y-2">
+              {cards
+                .filter((c) => col.statuses.includes(c.status))
+                .map((card) => (
+                  <BoardCard key={card.id} card={card} onSelect={onSelect} />
+                ))}
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -725,34 +792,29 @@ function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => v
       draggable={draggable}
       onDragStart={(e) => e.dataTransfer.setData('text/slipway-card', card.id)}
       onClick={() => onSelect(card.id)}
-      className={`rounded-lg bg-zinc-900 border border-zinc-800 p-3 cursor-pointer hover:border-zinc-600 ${
+      style={{ borderLeftColor: SIGNAL[card.status] }}
+      className={`bg-panel border border-line border-l-2 rounded-[3px] p-3 cursor-pointer hover:border-line-strong transition-colors ${
         draggable ? 'cursor-grab' : ''
       }`}
     >
       <div className="flex items-start justify-between gap-2">
-        <span className="text-sm leading-snug">
-          {card.kind === 'spec' && '🎯 '}
-          {card.auto === 1 && '🚀 '}
+        <span className="text-sm leading-snug text-fg">
+          <span className="inline-flex gap-1 mr-1.5 align-[1px]">
+            {card.kind === 'spec' && <Tag>spec</Tag>}
+            {card.auto === 1 && <Tag>auto</Tag>}
+          </span>
           {card.title}
         </span>
-        <span className="flex items-center gap-1 shrink-0">
-          <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${STATUS_STYLES[card.status]}`}>
-            {card.status}
-          </span>
-          <DeleteButton card={card} compact />
-        </span>
+        <DeleteButton card={card} compact />
       </div>
-      <div className="flex items-center gap-2 mt-1">
+      <div className="flex items-center gap-2.5 mt-2 font-mono text-[10px] text-fg-faint">
+        <StatusTag status={card.status} />
         {card.status === 'running' && <Timing card={card} typicalMs={null} />}
-        {card.cost_usd != null && (
-          <span className="text-[10px] text-zinc-500">${card.cost_usd.toFixed(4)}</span>
-        )}
-        {(card.model || card.effort) && (
-          <span className="text-[10px] text-zinc-600">{[card.model, card.effort].filter(Boolean).join('·')}</span>
-        )}
+        {card.cost_usd != null && <span className="tabular-nums">${card.cost_usd.toFixed(4)}</span>}
+        {(card.model || card.effort) && <span>{[card.model, card.effort].filter(Boolean).join('·')}</span>}
       </div>
       {card.status === 'review' && (
-        <div className="flex gap-1.5 mt-2" onClick={(e) => e.stopPropagation()}>
+        <div className="flex gap-1.5 mt-2.5" onClick={(e) => e.stopPropagation()}>
           <ReviewActions card={card} compact onSendBack={() => onSelect(card.id)} />
         </div>
       )}
@@ -775,27 +837,19 @@ function DeleteButton({ card, compact }: { card: Card; compact?: boolean }) {
   };
   if (compact) {
     return (
-      <button onClick={del} title="Delete card" className="text-zinc-600 hover:text-red-400 text-xs px-0.5">
-        ✕
+      <button onClick={del} title="Delete card" className="text-fg-faint hover:text-signal-failed shrink-0 text-xs">
+        <Icon name="close" />
       </button>
     );
   }
   return (
-    <button onClick={del} className="rounded-lg bg-zinc-800 hover:bg-red-900 px-3 py-1.5 text-sm font-medium" title="Delete card">
-      🗑
+    <button onClick={del} className={`${BTN_SECONDARY} hover:border-signal-failed hover:text-signal-failed`} title="Delete card">
+      <Icon name="trash" />
     </button>
   );
 }
 
-function ReviewActions({
-  card,
-  compact,
-  onSendBack,
-}: {
-  card: Card;
-  compact?: boolean;
-  onSendBack?: () => void;
-}) {
+function ReviewActions({ card, compact, onSendBack }: { card: Card; compact?: boolean; onSendBack?: () => void }) {
   const size = compact ? 'px-2 py-1 text-xs' : 'px-3 py-1.5 text-sm';
   const act = (path: string, body?: unknown) =>
     api(`/api/cards/${card.id}/${path}`, {
@@ -804,18 +858,11 @@ function ReviewActions({
     }).catch((err) => alert(err.message));
   return (
     <>
-      <button
-        onClick={() => act('accept')}
-        className={`rounded-lg bg-emerald-600 hover:bg-emerald-500 font-medium ${size}`}
-      >
+      <button onClick={() => act('accept')} className={`${BTN_PRIMARY} ${size}`}>
         Accept
       </button>
       {onSendBack && (
-        <button
-          onClick={onSendBack}
-          title="Open the card and reply to the agent"
-          className={`rounded-lg bg-amber-600 hover:bg-amber-500 font-medium ${size}`}
-        >
+        <button onClick={onSendBack} title="Open the card and reply to the agent" className={`${BTN_SECONDARY} ${size}`}>
           Send back
         </button>
       )}
@@ -823,7 +870,7 @@ function ReviewActions({
         onClick={() => {
           if (window.confirm('Discard all changes from this card?')) act('discard');
         }}
-        className={`rounded-lg bg-zinc-700 hover:bg-zinc-600 font-medium ${size}`}
+        className={`${BTN_QUIET} ${size}`}
       >
         Discard
       </button>
@@ -836,14 +883,14 @@ function Timing({ card, typicalMs }: { card: Card; typicalMs: number | null }) {
   const now = useNow(running);
   if (running && card.started_at) {
     return (
-      <span className="text-xs text-zinc-400 tabular-nums">
-        ⏱ {fmtDur(now - card.started_at)}
-        {typicalMs != null && <span className="text-zinc-600"> · usually ~{fmtDur(typicalMs)}</span>}
+      <span className="font-mono text-xs text-fg-dim tabular-nums">
+        {fmtDur(now - card.started_at)}
+        {typicalMs != null && <span className="text-fg-faint"> · usually ~{fmtDur(typicalMs)}</span>}
       </span>
     );
   }
   if (card.started_at && card.finished_at) {
-    return <span className="text-xs text-zinc-500 tabular-nums">took {fmtDur(card.finished_at - card.started_at)}</span>;
+    return <span className="font-mono text-xs text-fg-faint tabular-nums">took {fmtDur(card.finished_at - card.started_at)}</span>;
   }
   return null;
 }
@@ -887,40 +934,33 @@ function SessionView({
 
   return (
     <div className="h-full flex flex-col">
-      <header className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between gap-4">
+      <header className="px-6 py-4 border-b border-line flex items-center justify-between gap-4">
         <div className="min-w-0 flex items-center gap-3">
-          <button onClick={onBack} className="text-zinc-500 hover:text-zinc-200 text-sm shrink-0">
-            ← Board
+          <button onClick={onBack} className={`${BTN_QUIET} px-2 py-1 text-xs shrink-0`}>
+            <Icon name="back" /> Board
           </button>
-          <div className="min-w-0">
-            <h2 className="font-semibold truncate">{card.title}</h2>
-            <p className="text-xs text-zinc-500 truncate">{card.prompt}</p>
+          <div className="min-w-0 border-l border-line pl-3">
+            <h2 className="font-display font-semibold truncate text-fg">{card.title}</h2>
+            <p className="text-xs text-fg-faint truncate">{card.prompt}</p>
           </div>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-3 shrink-0">
           {card.status === 'review' && <ReviewActions card={card} />}
           <Timing card={card} typicalMs={typicalMs} />
           <ModelPicker card={card} models={models} accounts={accounts} />
-          {card.cost_usd != null && (
-            <span className="text-xs text-zinc-500">${card.cost_usd.toFixed(4)}</span>
-          )}
-          <span className={`text-xs px-2 py-1 rounded-full ${STATUS_STYLES[card.status]}`}>
-            {card.status}
-          </span>
+          {card.cost_usd != null && <span className="font-mono text-xs text-fg-faint tabular-nums">${card.cost_usd.toFixed(4)}</span>}
+          <StatusTag status={card.status} />
           <DeleteButton card={card} />
           {card.status === 'backlog' || card.status === 'failed' ? (
-            <button
-              onClick={() => api(`/api/cards/${card.id}/start`, { method: 'POST' })}
-              className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-sm font-medium"
-            >
-              ▶ Run
+            <button onClick={() => api(`/api/cards/${card.id}/start`, { method: 'POST' })} className={BTN_PRIMARY}>
+              <Icon name="play" className="text-[10px]" /> Run
             </button>
           ) : card.status === 'running' ? (
             <button
               onClick={() => api(`/api/cards/${card.id}/stop`, { method: 'POST' })}
-              className="rounded-lg bg-red-700 hover:bg-red-600 px-3 py-1.5 text-sm font-medium"
+              className={`${BTN_SECONDARY} border-signal-failed/60 text-signal-failed hover:border-signal-failed`}
             >
-              ■ Stop
+              <Icon name="stop" className="text-[10px]" /> Stop
             </button>
           ) : null}
         </div>
@@ -934,7 +974,7 @@ function SessionView({
           <PermissionBanner key={p.id} req={p} />
         ))}
         {card.summary && (
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 text-sm whitespace-pre-wrap leading-relaxed">
+          <div className="border border-line border-l-2 border-l-brass bg-panel rounded-[3px] p-4 text-sm whitespace-pre-wrap leading-relaxed text-fg-dim">
             {card.summary}
           </div>
         )}
@@ -944,9 +984,9 @@ function SessionView({
       {(card.status === 'review' || card.status === 'failed') && <ReplyBox card={card} />}
 
       {checkpoints.length > 0 && (
-        <footer className="border-t border-zinc-800 px-6 py-3">
+        <footer className="border-t border-line px-6 py-3">
           <div className="flex items-center gap-2 overflow-x-auto">
-            <span className="text-xs text-zinc-500 shrink-0">Timeline:</span>
+            <span className={`${LABEL} shrink-0`}>Timeline</span>
             {checkpoints.map((cp, i) => (
               <button
                 key={cp.sha}
@@ -960,11 +1000,11 @@ function SessionView({
                     }).catch((err) => alert(err.message));
                   }
                 }}
-                className={`shrink-0 text-xs px-2 py-1 rounded-full border font-mono ${
+                className={`shrink-0 font-mono text-[11px] px-2 py-1 rounded-[3px] border transition-colors disabled:opacity-40 ${
                   i === checkpoints.length - 1
-                    ? 'border-blue-600 text-blue-400'
-                    : 'border-zinc-700 text-zinc-400 hover:border-zinc-500'
-                } disabled:opacity-40`}
+                    ? 'border-brass text-brass'
+                    : 'border-line text-fg-faint hover:border-line-strong hover:text-fg-dim'
+                }`}
               >
                 {cp.label}
               </button>
@@ -988,7 +1028,7 @@ function ReplyBox({ card }: { card: Card }) {
       .catch((err) => alert(err.message));
   };
   return (
-    <div className="border-t border-zinc-800 px-6 py-3 flex gap-2">
+    <div className="border-t border-line px-6 py-3 flex gap-2">
       <textarea
         value={text}
         onChange={(e) => setText(e.target.value)}
@@ -1001,13 +1041,9 @@ function ReplyBox({ card }: { card: Card }) {
             ? 'Answer the questions… (the coach will then generate cards)'
             : 'Reply to the agent — it resumes this session…'
         }
-        className="flex-1 resize-none rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-sm placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-blue-600"
+        className={`${FIELD} flex-1 resize-none`}
       />
-      <button
-        onClick={send}
-        disabled={!text.trim()}
-        className="rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 px-4 text-sm font-medium"
-      >
+      <button onClick={send} disabled={!text.trim()} className={`${BTN_PRIMARY} px-4`}>
         Send
       </button>
     </div>
@@ -1018,24 +1054,18 @@ function PermissionBanner({ req }: { req: PermissionRequest }) {
   const answer = (behavior: 'allow' | 'deny') =>
     api(`/api/permissions/${req.id}`, { method: 'POST', body: JSON.stringify({ behavior }) });
   return (
-    <div className="rounded-xl border border-amber-600/50 bg-amber-950/40 p-4">
-      <p className="text-sm font-medium text-amber-300 mb-1">
-        Agent wants to use <code className="font-mono">{req.toolName}</code>
+    <div className="border border-line border-l-2 border-l-signal-review bg-panel rounded-[3px] p-4">
+      <p className="text-sm font-medium text-fg mb-1">
+        Agent wants to use <code className="font-mono text-signal-review">{req.toolName}</code>
       </p>
-      <pre className="text-xs text-zinc-400 max-h-40 overflow-auto whitespace-pre-wrap mb-3">
+      <pre className="font-mono text-xs text-fg-dim max-h-40 overflow-auto whitespace-pre-wrap mb-3">
         {JSON.stringify(req.input, null, 2)}
       </pre>
       <div className="flex gap-2">
-        <button
-          onClick={() => answer('allow')}
-          className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-1.5 text-sm font-medium"
-        >
+        <button onClick={() => answer('allow')} className={BTN_PRIMARY}>
           Allow
         </button>
-        <button
-          onClick={() => answer('deny')}
-          className="rounded-lg bg-zinc-700 hover:bg-zinc-600 px-4 py-1.5 text-sm font-medium"
-        >
+        <button onClick={() => answer('deny')} className={BTN_QUIET}>
           Deny
         </button>
       </div>
@@ -1043,84 +1073,86 @@ function PermissionBanner({ req }: { req: PermissionRequest }) {
   );
 }
 
+/** Event notice with a keel-line accent in the given signal colour. */
+function Notice({ color, title, children }: { color: string; title: React.ReactNode; children?: React.ReactNode }) {
+  return (
+    <div className="border border-line rounded-[3px] p-4 bg-panel" style={{ borderLeftColor: color, borderLeftWidth: 2 }}>
+      <p className="text-sm font-medium mb-1" style={{ color }}>
+        {title}
+      </p>
+      {children}
+    </div>
+  );
+}
+
 function EventItem({ event }: { event: EventRow }) {
   const payload = useMemo(() => JSON.parse(event.payload), [event.payload]);
+  const C = {
+    live: 'var(--color-signal-running)',
+    hold: 'var(--color-signal-review)',
+    clear: 'var(--color-signal-done)',
+    fault: 'var(--color-signal-failed)',
+  };
 
   if (event.type === 'error') {
-    return <div className="text-sm text-red-400">✖ {payload.message}</div>;
+    return <div className="font-mono text-sm text-signal-failed">{payload.message}</div>;
   }
   if (event.type === 'verify_start') {
-    return <div className="text-xs text-zinc-500">⛵ vibe check running…</div>;
+    return <div className={`${LABEL} text-fg-dim`}>Vibe check running…</div>;
   }
   if (event.type === 'review_start') {
-    return <div className="text-xs text-zinc-500">🔍 reviewer agent checking the diff…</div>;
+    return <div className={`${LABEL} text-fg-dim`}>Reviewer checking the diff…</div>;
   }
   if (event.type === 'agent_review') {
     return (
-      <div
-        className={`rounded-xl border p-4 ${
-          payload.approve ? 'border-emerald-700/50 bg-emerald-950/30' : 'border-orange-700/50 bg-orange-950/30'
-        }`}
-      >
-        <p className={`text-sm font-medium mb-2 ${payload.approve ? 'text-emerald-400' : 'text-orange-400'}`}>
-          {payload.approve ? '🔍 Reviewer: approved' : '🔍 Reviewer: rejected — sending back'}
-        </p>
-        <pre className="text-xs text-zinc-400 whitespace-pre-wrap max-h-40 overflow-auto">{payload.notes}</pre>
-      </div>
+      <Notice color={payload.approve ? C.clear : C.hold} title={payload.approve ? 'Reviewer — approved' : 'Reviewer — rejected, sending back'}>
+        <pre className="font-mono text-xs text-fg-dim whitespace-pre-wrap max-h-40 overflow-auto">{payload.notes}</pre>
+      </Notice>
     );
   }
   if (event.type === 'conflict') {
     return (
-      <div className="rounded-xl border border-amber-700/50 bg-amber-950/30 p-4">
-        <p className="text-sm font-medium text-amber-400 mb-1">
-          ⚔️ Merge conflict with {payload.base ?? 'the base branch'} — agent is resolving it
-        </p>
-        <p className="text-xs text-zinc-400">
+      <Notice color={C.hold} title={`Merge conflict with ${payload.base ?? 'the base branch'} — agent is resolving it`}>
+        <p className="text-xs text-fg-dim leading-relaxed">
           Newer changes landed on {payload.base ?? 'the base branch'} after this card started
-          {payload.files?.length ? <> — conflicting files: {payload.files.join(', ')}</> : null}.
-          The card will return to Review once the conflicts are resolved.
+          {payload.files?.length ? <> — conflicting files: {payload.files.join(', ')}</> : null}. The card returns to Review once resolved.
         </p>
-      </div>
+      </Notice>
     );
   }
   if (event.type === 'auto_accept') {
-    return <div className="text-xs text-emerald-400">🚀 autopilot merged this card into the base branch</div>;
+    return <div className="font-mono text-xs text-signal-done uppercase tracking-[0.12em]">Autopilot launched this card into the base branch</div>;
   }
   if (event.type === 'chain_next') {
     return (
-      <div className="text-xs text-zinc-400">
-        🚀 autopilot dispatched next card: <span className="text-zinc-300">{payload.title}</span>
+      <div className="font-mono text-xs text-fg-dim">
+        Autopilot dispatched next card: <span className="text-fg">{payload.title}</span>
       </div>
     );
   }
   if (event.type === 'chain_done') {
-    return <div className="text-xs text-emerald-400">🏁 autopilot chain complete</div>;
+    return <div className="font-mono text-xs text-signal-done uppercase tracking-[0.12em]">Autopilot chain complete</div>;
   }
   if (event.type === 'spawned_cards') {
     return (
-      <div className="rounded-xl border border-blue-700/50 bg-blue-950/30 p-4">
-        <p className="text-sm font-medium text-blue-300 mb-1">🎯 Spec Coach created {payload.titles.length} cards</p>
-        <ul className="text-xs text-zinc-400 list-disc list-inside space-y-0.5">
+      <Notice color={C.live} title={`Spec created ${payload.titles.length} cards`}>
+        <ul className="text-xs text-fg-dim space-y-0.5 mt-1">
           {payload.titles.map((t: string, i: number) => (
-            <li key={i}>{t}</li>
+            <li key={i} className="flex gap-2">
+              <span className="font-mono text-fg-faint">{String(i + 1).padStart(2, '0')}</span>
+              {t}
+            </li>
           ))}
         </ul>
-        <p className="text-xs text-zinc-500 mt-2">They're waiting in Backlog — drag them to Running.</p>
-      </div>
+        <p className="text-xs text-fg-faint mt-2">Waiting in Backlog — drag them to Running.</p>
+      </Notice>
     );
   }
   if (event.type === 'verify') {
     return (
-      <div
-        className={`rounded-xl border p-4 ${
-          payload.ok ? 'border-emerald-700/50 bg-emerald-950/30' : 'border-red-700/50 bg-red-950/30'
-        }`}
-      >
-        <p className={`text-sm font-medium mb-2 ${payload.ok ? 'text-emerald-400' : 'text-red-400'}`}>
-          {payload.ok ? '✓ Vibe check passed' : '✖ Vibe check failed — sending back to agent'}
-        </p>
-        <pre className="text-xs text-zinc-400 whitespace-pre-wrap max-h-48 overflow-auto">{payload.report}</pre>
-      </div>
+      <Notice color={payload.ok ? C.clear : C.fault} title={payload.ok ? 'Vibe check passed' : 'Vibe check failed — sending back to agent'}>
+        <pre className="font-mono text-xs text-fg-dim whitespace-pre-wrap max-h-48 overflow-auto">{payload.report}</pre>
+      </Notice>
     );
   }
   if (event.type !== 'sdk') return null;
@@ -1128,7 +1160,7 @@ function EventItem({ event }: { event: EventRow }) {
   const msg = payload;
   if (msg.type === 'system' && msg.subtype === 'init') {
     return (
-      <div className="text-xs text-zinc-500">
+      <div className="font-mono text-[11px] text-fg-faint">
         session started · model {msg.model} · {msg.cwd}
       </div>
     );
@@ -1139,7 +1171,7 @@ function EventItem({ event }: { event: EventRow }) {
       <div className="space-y-2">
         {blocks.map((b: any, i: number) =>
           b.type === 'text' ? (
-            <p key={i} className="text-sm whitespace-pre-wrap leading-relaxed">
+            <p key={i} className="text-sm whitespace-pre-wrap leading-relaxed text-fg">
               {b.text}
             </p>
           ) : b.type === 'tool_use' ? (
@@ -1151,9 +1183,8 @@ function EventItem({ event }: { event: EventRow }) {
   }
   if (msg.type === 'result') {
     return (
-      <div className="text-xs text-zinc-500 border-t border-zinc-800 pt-2">
-        {msg.subtype === 'success' ? '✓ finished' : `✖ ${msg.subtype}`} · {msg.num_turns} turns ·{' '}
-        {(msg.duration_ms / 1000).toFixed(1)}s
+      <div className="font-mono text-[11px] text-fg-faint border-t border-line pt-2">
+        {msg.subtype === 'success' ? 'finished' : msg.subtype} · {msg.num_turns} turns · {(msg.duration_ms / 1000).toFixed(1)}s
         {msg.total_cost_usd != null && <> · ${msg.total_cost_usd.toFixed(4)}</>}
       </div>
     );
@@ -1163,21 +1194,14 @@ function EventItem({ event }: { event: EventRow }) {
 
 function ToolChip({ name, input }: { name: string; input: Record<string, unknown> }) {
   const [open, setOpen] = useState(false);
-  const summary =
-    (input?.command as string) ??
-    (input?.file_path as string) ??
-    (input?.pattern as string) ??
-    '';
+  const summary = (input?.command as string) ?? (input?.file_path as string) ?? (input?.pattern as string) ?? '';
   return (
-    <div className="rounded-lg bg-zinc-900 border border-zinc-800">
-      <button
-        onClick={() => setOpen(!open)}
-        className="w-full text-left px-3 py-1.5 text-xs font-mono text-zinc-400 truncate"
-      >
-        <span className="text-blue-400">{name}</span> {summary}
+    <div className="bg-well border border-line rounded-[3px]">
+      <button onClick={() => setOpen(!open)} className="w-full text-left px-3 py-1.5 text-xs font-mono text-fg-dim truncate">
+        <span className="text-brass">{name}</span> {summary}
       </button>
       {open && (
-        <pre className="px-3 pb-2 text-xs text-zinc-500 max-h-48 overflow-auto whitespace-pre-wrap">
+        <pre className="px-3 pb-2 text-xs text-fg-faint max-h-48 overflow-auto whitespace-pre-wrap font-mono">
           {JSON.stringify(input, null, 2)}
         </pre>
       )}
@@ -1187,20 +1211,20 @@ function ToolChip({ name, input }: { name: string; input: Record<string, unknown
 
 function DiffView({ diff }: { diff: string }) {
   return (
-    <div className="rounded-xl border border-zinc-800 overflow-hidden">
-      <div className="px-3 py-2 bg-zinc-900 text-xs font-medium text-zinc-400">Changes</div>
-      <pre className="text-xs overflow-auto max-h-[50vh] p-3 font-mono leading-relaxed">
+    <div className="border border-line rounded-[3px] overflow-hidden">
+      <div className={`px-3 py-2 bg-well border-b border-line ${LABEL} text-fg-dim`}>Changes</div>
+      <pre className="text-xs overflow-auto max-h-[50vh] p-3 font-mono leading-relaxed bg-well">
         {diff.split('\n').map((line, i) => (
           <div
             key={i}
             className={
               line.startsWith('+') && !line.startsWith('+++')
-                ? 'text-emerald-400'
+                ? 'text-signal-done'
                 : line.startsWith('-') && !line.startsWith('---')
-                  ? 'text-red-400'
+                  ? 'text-signal-failed'
                   : line.startsWith('@@') || line.startsWith('diff ')
-                    ? 'text-blue-400'
-                    : 'text-zinc-400'
+                    ? 'text-brass'
+                    : 'text-fg-dim'
             }
           >
             {line || ' '}
