@@ -1,14 +1,14 @@
 import Fastify from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { Db } from './db.js';
 import { Hub } from './hub.js';
 import { SessionManager } from './agents.js';
 import { WorktreeManager } from './worktrees.js';
-import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
+import { workingTreeDiff, branchDiff, isGitRepo, git } from './git.js';
 import { CheckpointManager } from './checkpoints.js';
 import { startPreviewProxy } from './preview.js';
 import { getUsage } from './usage.js';
@@ -60,7 +60,19 @@ export async function startServer(
   const db = new Db(projectDir);
   const hub = new Hub();
   const worktrees = new WorktreeManager(projectDir);
-  if (await isGitRepo(projectDir)) worktrees.ensureExcluded();
+  // Worktrees, the timeline, and Accept all need git — initialize new project
+  // folders automatically with a sane .gitignore and a snapshot commit.
+  if (!(await isGitRepo(projectDir))) {
+    const gitignore = join(projectDir, '.gitignore');
+    if (!existsSync(gitignore)) {
+      writeFileSync(gitignore, 'node_modules/\ndist/\nbuild/\n.slipway/\n*.log\n.env\n.DS_Store\n');
+    }
+    const identity = ['-c', 'user.email=slipway@localhost', '-c', 'user.name=Slipway'];
+    await git(projectDir, ['init', '-b', 'main']);
+    await git(projectDir, ['add', '-A']);
+    await git(projectDir, [...identity, 'commit', '--allow-empty', '-m', 'slipway: initial snapshot']);
+  }
+  worktrees.ensureExcluded();
   const checkpoints = new CheckpointManager();
   const sessions = new SessionManager(db, hub, projectDir, worktrees, checkpoints);
 
@@ -249,6 +261,13 @@ export async function startServer(
     const card = db.getCard(req.params.id);
     if (!card) return reply.code(404).send({ error: 'card not found' });
     if (card.status !== 'review') return reply.code(409).send({ error: `card is ${card.status}, not review` });
+    // Cards from before the project had git wrote directly into the project
+    // folder — there is nothing to merge, the changes are already in place.
+    if (!card.worktree) {
+      const updated = db.updateCard(card.id, { status: 'done' });
+      hub.broadcast('card_update', updated);
+      return updated;
+    }
     try {
       await worktrees.accept(card);
     } catch (err) {
