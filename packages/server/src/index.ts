@@ -14,6 +14,8 @@ import { startPreviewProxy } from './preview.js';
 import { getUsage } from './usage.js';
 import { getModels } from './models.js';
 import { listAccounts, createAccount, deleteAccount, openLoginTerminal } from './accounts.js';
+import { detectRunInfo } from './runinfo.js';
+import { openTerminal } from './terminal.js';
 import { readFileSync, existsSync as fsExistsSync } from 'node:fs';
 
 export interface ServerOptions {
@@ -136,6 +138,29 @@ export async function startServer(
     name: projectDir.split('/').filter(Boolean).pop(),
     previewUrl,
   }));
+
+  // How to start the program built in this project — always available so the
+  // user never has to guess. GET describes it; POST launches it in a terminal.
+  app.get('/api/runinfo', async () => detectRunInfo(projectDir));
+
+  app.post('/api/run', async (_req, reply) => {
+    const info = detectRunInfo(projectDir);
+    if (!info.command) return reply.code(400).send({ error: info.note });
+    const name = projectDir.split('/').filter(Boolean).pop() ?? 'app';
+    // The user's interactive shell may not have node/npm on PATH (e.g. a
+    // user-local Node install). Slipway's server runs under that same node, so
+    // prepend its bin dir — this makes `npm`/`node`/`npx` resolve in the
+    // launched terminal regardless of the user's shell config.
+    const nodeBin = dirname(process.execPath);
+    const script =
+      `export PATH=${JSON.stringify(nodeBin)}:"$PATH"; ${info.command}` +
+      `; echo; echo "[program exited — press Enter to close]"; read _`;
+    const opened = openTerminal(`Run: ${name}`, script, info.cwd);
+    if (!opened) {
+      return reply.code(500).send({ error: `No terminal emulator found. Run it yourself:\n  cd ${info.cwd}\n  ${info.command}` });
+    }
+    return { ok: true, command: info.command };
+  });
 
   app.get('/api/cards', async () => db.listCards());
 

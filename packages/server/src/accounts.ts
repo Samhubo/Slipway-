@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { spawn } from 'node:child_process';
 import { getUsageFor, type UsageData } from './usage.js';
+import { openTerminal } from './terminal.js';
 
 const ACCOUNTS_ROOT = join(homedir(), '.config', 'slipway', 'accounts');
 
@@ -70,23 +70,7 @@ export function openLoginTerminal(name: string): boolean {
   const dir = accountConfigDir(name);
   if (!dir) return false;
   const script = `${loginCommand(dir)}; echo; echo "You can close this window."; sleep 15`;
-  const candidates: [string, string[]][] = [
-    ['kitty', ['--title', `Slipway login: ${name}`, 'sh', '-c', script]],
-    ['alacritty', ['-T', `Slipway login: ${name}`, '-e', 'sh', '-c', script]],
-    ['foot', ['-T', `Slipway login: ${name}`, 'sh', '-c', script]],
-    ['konsole', ['-e', 'sh', '-c', script]],
-    ['xterm', ['-T', `Slipway login: ${name}`, '-e', 'sh', '-c', script]],
-  ];
-  for (const [bin, args] of candidates) {
-    try {
-      const child = spawn(bin, args, { stdio: 'ignore', detached: true });
-      child.unref();
-      if (child.pid) return true;
-    } catch {
-      // try the next terminal
-    }
-  }
-  return false;
+  return openTerminal(`Slipway login: ${name}`, script);
 }
 
 /** For "auto" cards: the logged-in account with the most 5h headroom. */

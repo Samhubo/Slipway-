@@ -165,9 +165,12 @@ export default function App() {
     <div className="flex h-screen">
       <aside className="w-80 shrink-0 border-r border-zinc-800 flex flex-col">
         <header className="px-4 py-3 border-b border-zinc-800">
-          <h1 className="text-lg font-semibold tracking-tight">
-            ⛵ Slipway <span className="text-zinc-500 text-sm font-normal">/ {projectName}</span>
-          </h1>
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="text-lg font-semibold tracking-tight">
+              ⛵ Slipway <span className="text-zinc-500 text-sm font-normal">/ {projectName}</span>
+            </h1>
+            <RunAppButton />
+          </div>
           {previewUrl && (
             <div className="flex gap-1 mt-2">
               <button
@@ -238,6 +241,87 @@ export default function App() {
 
 const SELECT_CLS =
   'flex-1 min-w-0 rounded-lg bg-zinc-900 border border-zinc-800 px-1.5 py-1 text-xs text-zinc-300 focus:outline-none';
+
+interface RunInfo {
+  command: string | null;
+  cwd: string;
+  note: string;
+}
+
+/** Always-visible "how to start this program" control. Shows the detected
+ *  command (with copy) and can launch it in a real terminal window. */
+function RunAppButton() {
+  const [info, setInfo] = useState<RunInfo | null>(null);
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [launchMsg, setLaunchMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    api<RunInfo>('/api/runinfo').then(setInfo).catch(() => {});
+  }, []);
+
+  const copy = () => {
+    if (!info?.command) return;
+    navigator.clipboard.writeText(`cd ${info.cwd}\n${info.command}`).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  const launch = async () => {
+    setLaunchMsg('Opening a terminal…');
+    try {
+      await api('/api/run', { method: 'POST' });
+      setLaunchMsg('Launched in a new terminal window.');
+    } catch (err) {
+      setLaunchMsg(err instanceof Error ? err.message : String(err));
+    }
+    setTimeout(() => setLaunchMsg(null), 6000);
+  };
+
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        title="How to start the program built in this project"
+        className="text-xs px-2.5 py-1 rounded-full bg-emerald-700 hover:bg-emerald-600 font-medium shrink-0"
+      >
+        ▶ Run app
+      </button>
+      {open && (
+        <div className="absolute right-0 top-8 z-20 w-80 rounded-xl border border-zinc-700 bg-zinc-900 shadow-xl p-3 space-y-2">
+          <p className="text-xs text-zinc-400">How to start this program</p>
+          {info?.command ? (
+            <>
+              <code className="block text-xs bg-black/50 rounded-lg px-2 py-1.5 text-emerald-300 whitespace-pre-wrap break-all">
+                cd {info.cwd}
+                {'\n'}
+                {info.command}
+              </code>
+              <p className="text-[11px] text-zinc-500">{info.note}</p>
+              <div className="flex gap-1.5 pt-1">
+                <button
+                  onClick={launch}
+                  className="flex-1 text-xs rounded-lg bg-emerald-700 hover:bg-emerald-600 px-2 py-1.5 font-medium"
+                >
+                  Open in terminal
+                </button>
+                <button
+                  onClick={copy}
+                  className="text-xs rounded-lg bg-zinc-800 hover:bg-zinc-700 px-2 py-1.5"
+                >
+                  {copied ? 'Copied ✓' : 'Copy'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="text-xs text-zinc-500">{info?.note ?? 'Detecting…'}</p>
+          )}
+          {launchMsg && <p className="text-[11px] text-zinc-400 whitespace-pre-wrap">{launchMsg}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Inline model/effort/account switch on a card's header. Lets you re-run a
  *  card on a different model — e.g. move a Fable card to Opus when Fable's
