@@ -57,6 +57,17 @@ The preview proxy serves on `port + 1` (default `4178`) and falls back to `verif
 when `preview.url` is not set. Screenshots need Playwright's browser once:
 `npx playwright install chromium`.
 
+## Autopilot (swarm mode)
+
+Tick **🎯 Spec Coach** and **🚀 Autopilot** together on a card: the coach interviews you,
+generates a chain of small implementation cards, then builds them **sequentially and
+hands-free** — each card is verified by the Vibe Check pipeline, judged by a read-only
+**Reviewer agent** (`VERDICT: APPROVE/REJECT` against the card's requirements), and
+squash-merged automatically on approval before the next card dispatches. A rejected card
+gets one retry with the reviewer's notes; anything still failing parks in Review for you
+(with a desktop notification). Autopilot also works on single cards, and manual cards can
+opt into the reviewer pass with `"reviewer": true` in `.slipway/config.json`.
+
 ## Multiple Claude accounts
 
 The Accounts panel (bottom of the sidebar) shows live usage bars per account and lets you

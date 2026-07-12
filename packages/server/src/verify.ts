@@ -31,15 +31,24 @@ export interface VerifyResult {
   report: string;
 }
 
-export function loadVerifyConfig(projectDir: string): VerifyConfig | null {
+function loadProjectConfig(projectDir: string): Record<string, unknown> | null {
   const path = join(projectDir, '.slipway', 'config.json');
   if (!existsSync(path)) return null;
   try {
-    const config = JSON.parse(readFileSync(path, 'utf8'));
-    return config.verify ?? null;
+    return JSON.parse(readFileSync(path, 'utf8'));
   } catch {
     return null;
   }
+}
+
+export function loadVerifyConfig(projectDir: string): VerifyConfig | null {
+  return (loadProjectConfig(projectDir)?.verify as VerifyConfig | undefined) ?? null;
+}
+
+/** Whether manually-dispatched cards should also get the reviewer-agent pass.
+ *  Autopilot cards are always reviewed regardless of this flag. */
+export function reviewerEnabled(projectDir: string): boolean {
+  return loadProjectConfig(projectDir)?.reviewer === true;
 }
 
 const tail = (s: string, n = 4000) => (s.length > n ? '…' + s.slice(-n) : s);

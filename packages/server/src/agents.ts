@@ -4,8 +4,8 @@ import type { Hub } from './hub.js';
 import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
 import { WorktreeManager } from './worktrees.js';
 import { CheckpointManager } from './checkpoints.js';
-import { summarizeDiff } from './review.js';
-import { loadVerifyConfig, runVerify } from './verify.js';
+import { summarizeDiff, reviewDiff, type ReviewVerdict } from './review.js';
+import { loadVerifyConfig, runVerify, reviewerEnabled } from './verify.js';
 import { accountConfigDir, pickLeastLoaded } from './accounts.js';
 
 type Emit = (type: string, payload: unknown) => void;
@@ -51,6 +51,7 @@ export class SessionManager {
     if (this.running.has(card.id)) throw new Error(`card ${card.id} is already running`);
     const abort = new AbortController();
     this.running.set(card.id, abort);
+    let retryPrompt: string | null = null;
 
     const emit: Emit = (type, payload) => {
       const row = this.db.addEvent(card.id, type, payload);
@@ -108,13 +109,39 @@ export class SessionManager {
         ? await branchDiff(card.worktree, card.base_branch!)
         : await workingTreeDiff(cwd);
       emit('diff', { diff });
-      this.updateCard(card.id, { status: sessionFailed ? 'failed' : 'review', finished_at: Date.now() });
+
+      // Reviewer gate: always for autopilot cards, opt-in (config.reviewer)
+      // for manual ones. No verdict (reviewer errored) = park for a human.
+      let verdict: ReviewVerdict | null = null;
+      const wantReviewer =
+        !sessionFailed &&
+        !abort.signal.aborted &&
+        verified &&
+        diff.trim() !== '' &&
+        card.kind !== 'spec' &&
+        (card.auto === 1 || reviewerEnabled(this.projectDir));
+      if (wantReviewer) {
+        emit('review_start', {});
+        verdict = await reviewDiff(card.worktree ?? cwd, card.title, card.prompt, diff);
+        if (verdict) emit('agent_review', verdict);
+      }
+
+      // Spec cards produce conversation + spawned cards, never a merge — an
+      // autopilot spec closes itself once it has actually delivered its cards
+      // (not while it is still waiting for answers to its questions).
+      const specDelivered = card.kind === 'spec' && this.db.countChildren(card.id) > 0;
+      const restingStatus = sessionFailed ? 'failed' : card.auto === 1 && specDelivered ? 'done' : 'review';
+      this.updateCard(card.id, { status: restingStatus, finished_at: Date.now() });
 
       if (!sessionFailed && diff.trim() && card.kind !== 'spec') {
         const title = verified ? card.title : `${card.title} (verification still failing)`;
         void summarizeDiff(this.projectDir, title, diff).then((summary) => {
           if (summary) this.updateCard(card.id, { summary });
         });
+      }
+
+      if (card.auto === 1 && !sessionFailed && !abort.signal.aborted) {
+        retryPrompt = await this.autopilotStep(this.db.getCard(card.id)!, verified, verdict, emit);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -125,6 +152,58 @@ export class SessionManager {
       });
     } finally {
       this.running.delete(card.id);
+    }
+
+    // A rejected autopilot card retries once with the reviewer's notes; this
+    // must happen after the finally above releases the running lock.
+    if (retryPrompt) {
+      const fresh = this.db.getCard(card.id);
+      if (fresh) await this.start(fresh, retryPrompt);
+    }
+  }
+
+  /** Autopilot: approve → merge + dispatch next in chain; reject → request one
+   *  retry with the reviewer's notes; anything unclear → leave in Review. */
+  private async autopilotStep(
+    card: Card,
+    verified: boolean,
+    verdict: ReviewVerdict | null,
+    emit: Emit
+  ): Promise<string | null> {
+    if (card.kind === 'spec') {
+      // Still in the question phase: wait for the user's answers instead of
+      // declaring an empty chain finished.
+      if (this.db.countChildren(card.id) > 0) this.dispatchNext(card.id, emit);
+      return null;
+    }
+    if (!verified) return null; // vibe check exhausted its own retries: human's turn
+    if (verdict && !verdict.approve) {
+      if (card.auto_retries < 1) {
+        this.updateCard(card.id, { auto_retries: card.auto_retries + 1 });
+        return `An automated code reviewer rejected your changes. Address this feedback, then stop:\n\n${verdict.notes}`;
+      }
+      return null; // rejected twice: park in Review
+    }
+    if (!verdict) return null; // reviewer unavailable: park in Review
+    try {
+      await this.worktrees.accept(this.db.getCard(card.id)!);
+      this.updateCard(card.id, { status: 'done', worktree: null, branch: null });
+      emit('auto_accept', { ok: true });
+    } catch (err) {
+      emit('error', { message: `Autopilot could not merge: ${err instanceof Error ? err.message : err}` });
+      return null; // stays in Review with its diff intact
+    }
+    if (card.parent_id) this.dispatchNext(card.parent_id, emit);
+    return null;
+  }
+
+  private dispatchNext(parentId: string, emit: Emit) {
+    const next = this.db.nextChild(parentId);
+    if (next) {
+      emit('chain_next', { id: next.id, title: next.title });
+      void this.start(next);
+    } else {
+      emit('chain_done', {});
     }
   }
 
@@ -173,17 +252,22 @@ export class SessionManager {
           for (const match of block.text.matchAll(/```slipway-cards\s*([\s\S]*?)```/g)) {
             try {
               const specs = JSON.parse(match[1]) as { title?: string; prompt?: string }[];
+              let order = this.db.countChildren(card.id);
               const created = specs
                 .filter((s) => s.prompt?.trim())
                 .map((s) => {
                   const c = this.db.createCard({
                     title: s.title?.trim() || s.prompt!.trim().slice(0, 60),
                     prompt: s.prompt!.trim(),
+                    parentId: card.id,
+                    auto: card.auto === 1,
+                    chainOrder: order++,
+                    account: card.account,
                   });
                   this.hub.broadcast('card_update', c);
                   return c.title;
                 });
-              if (created.length) emit('spawned_cards', { titles: created });
+              if (created.length) emit('spawned_cards', { titles: created, auto: card.auto === 1 });
             } catch {
               emit('error', { message: 'Spec Coach produced an unparseable slipway-cards block' });
             }

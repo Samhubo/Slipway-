@@ -21,6 +21,10 @@ export interface Card {
   effort: string | null;
   kind: string; // 'task' | 'spec'
   account: string; // 'auto' | 'default' | account name
+  parent_id: string | null; // spec card that spawned this one
+  auto: number; // 1 = autopilot: auto-dispatch, reviewer-gate, auto-accept
+  chain_order: number | null;
+  auto_retries: number;
   started_at: number | null;
   finished_at: number | null;
   created_at: number;
@@ -75,6 +79,10 @@ export class Db {
       'ALTER TABLE cards ADD COLUMN finished_at INTEGER',
       "ALTER TABLE cards ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'",
       "ALTER TABLE cards ADD COLUMN account TEXT NOT NULL DEFAULT 'auto'",
+      'ALTER TABLE cards ADD COLUMN parent_id TEXT',
+      'ALTER TABLE cards ADD COLUMN auto INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE cards ADD COLUMN chain_order INTEGER',
+      'ALTER TABLE cards ADD COLUMN auto_retries INTEGER NOT NULL DEFAULT 0',
     ]) {
       try {
         this.db.exec(ddl);
@@ -92,6 +100,9 @@ export class Db {
     effort?: string;
     kind?: string;
     account?: string;
+    parentId?: string;
+    auto?: boolean;
+    chainOrder?: number;
   }): Card {
     const now = Date.now();
     const card: Card = {
@@ -110,6 +121,10 @@ export class Db {
       effort: input.effort ?? null,
       kind: input.kind ?? 'task',
       account: input.account ?? 'auto',
+      parent_id: input.parentId ?? null,
+      auto: input.auto ? 1 : 0,
+      chain_order: input.chainOrder ?? null,
+      auto_retries: 0,
       started_at: null,
       finished_at: null,
       created_at: now,
@@ -117,8 +132,8 @@ export class Db {
     };
     this.db
       .prepare(
-        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, kind, account, created_at, updated_at)
-         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @kind, @account, @created_at, @updated_at)`
+        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, kind, account, parent_id, auto, chain_order, auto_retries, created_at, updated_at)
+         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @kind, @account, @parent_id, @auto, @chain_order, @auto_retries, @created_at, @updated_at)`
       )
       .run(card);
     return card;
@@ -135,7 +150,7 @@ export class Db {
   updateCard(id: string, fields: Partial<Card>): Card | undefined {
     const allowed = [
       'status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd',
-      'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at', 'account',
+      'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at', 'account', 'auto_retries',
     ];
     const keys = Object.keys(fields).filter((k) => allowed.includes(k));
     if (keys.length === 0) return this.getCard(id);
@@ -158,6 +173,20 @@ export class Db {
       payload: JSON.stringify(payload),
       created_at: created,
     };
+  }
+
+  /** Next queued card of an autopilot chain, in build order. */
+  nextChild(parentId: string): Card | undefined {
+    return this.db
+      .prepare(
+        "SELECT * FROM cards WHERE parent_id = ? AND status = 'backlog' ORDER BY chain_order ASC, created_at ASC LIMIT 1"
+      )
+      .get(parentId) as Card | undefined;
+  }
+
+  countChildren(parentId: string): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM cards WHERE parent_id = ?').get(parentId) as { n: number };
+    return row.n;
   }
 
   deleteCard(id: string): void {

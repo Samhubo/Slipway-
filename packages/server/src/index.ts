@@ -136,9 +136,10 @@ export async function startServer(
       effort?: string;
       refine?: boolean;
       account?: string;
+      autopilot?: boolean;
     };
   }>('/api/cards', async (req, reply) => {
-    const { title, prompt, permissionMode, model, effort, refine, account } = req.body ?? {};
+    const { title, prompt, permissionMode, model, effort, refine, account, autopilot } = req.body ?? {};
     if (!prompt?.trim()) return reply.code(400).send({ error: 'prompt is required' });
     const idea = prompt.trim();
     const card = db.createCard({
@@ -149,6 +150,7 @@ export async function startServer(
       effort: effort || undefined,
       kind: refine ? 'spec' : 'task',
       account: account || undefined,
+      auto: autopilot === true,
     });
     hub.broadcast('card_update', card);
     return card;
@@ -262,8 +264,8 @@ export async function startServer(
     async (req, reply) => {
       const card = db.getCard(req.params.id);
       if (!card) return reply.code(404).send({ error: 'card not found' });
-      if (card.status !== 'review' && card.status !== 'failed') {
-        return reply.code(409).send({ error: `card is ${card.status}` });
+      if (card.status === 'running' || sessions.isRunning(card.id)) {
+        return reply.code(409).send({ error: 'card is running' });
       }
       const comment = req.body?.comment?.trim();
       if (!comment) return reply.code(400).send({ error: 'comment is required' });

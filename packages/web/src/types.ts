@@ -13,6 +13,8 @@ export interface Card {
   effort: string | null;
   kind: string;
   account: string;
+  auto: number;
+  parent_id: string | null;
   started_at: number | null;
   finished_at: number | null;
   created_at: number;

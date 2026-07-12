@@ -253,6 +253,7 @@ function NewCardForm({
   const [effort, setEffort] = useState('');
   const [account, setAccount] = useState('auto');
   const [refine, setRefine] = useState(false);
+  const [autopilot, setAutopilot] = useState(false);
   const [busy, setBusy] = useState(false);
   const loggedIn = accounts.filter((a) => a.loggedIn);
 
@@ -275,6 +276,7 @@ function NewCardForm({
           effort: effortDisabled ? '' : effort,
           refine,
           account,
+          autopilot,
         }),
       });
       setPrompt('');
@@ -363,6 +365,15 @@ function NewCardForm({
           className="accent-blue-600"
         />
         🎯 Spec Coach — clarify first, then generate a batch of small cards
+      </label>
+      <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={autopilot}
+          onChange={(e) => setAutopilot(e.target.checked)}
+          className="accent-blue-600"
+        />
+        🚀 Autopilot — reviewer agent gates each card; approved work merges itself
       </label>
       <button
         onClick={submit}
@@ -556,6 +567,7 @@ function BoardCard({ card, onSelect }: { card: Card; onSelect: (id: string) => v
       <div className="flex items-start justify-between gap-2">
         <span className="text-sm leading-snug">
           {card.kind === 'spec' && '🎯 '}
+          {card.auto === 1 && '🚀 '}
           {card.title}
         </span>
         <span className="flex items-center gap-1 shrink-0">
@@ -876,6 +888,36 @@ function EventItem({ event }: { event: EventRow }) {
   }
   if (event.type === 'verify_start') {
     return <div className="text-xs text-zinc-500">⛵ vibe check running…</div>;
+  }
+  if (event.type === 'review_start') {
+    return <div className="text-xs text-zinc-500">🔍 reviewer agent checking the diff…</div>;
+  }
+  if (event.type === 'agent_review') {
+    return (
+      <div
+        className={`rounded-xl border p-4 ${
+          payload.approve ? 'border-emerald-700/50 bg-emerald-950/30' : 'border-orange-700/50 bg-orange-950/30'
+        }`}
+      >
+        <p className={`text-sm font-medium mb-2 ${payload.approve ? 'text-emerald-400' : 'text-orange-400'}`}>
+          {payload.approve ? '🔍 Reviewer: approved' : '🔍 Reviewer: rejected — sending back'}
+        </p>
+        <pre className="text-xs text-zinc-400 whitespace-pre-wrap max-h-40 overflow-auto">{payload.notes}</pre>
+      </div>
+    );
+  }
+  if (event.type === 'auto_accept') {
+    return <div className="text-xs text-emerald-400">🚀 autopilot merged this card into the base branch</div>;
+  }
+  if (event.type === 'chain_next') {
+    return (
+      <div className="text-xs text-zinc-400">
+        🚀 autopilot dispatched next card: <span className="text-zinc-300">{payload.title}</span>
+      </div>
+    );
+  }
+  if (event.type === 'chain_done') {
+    return <div className="text-xs text-emerald-400">🏁 autopilot chain complete</div>;
   }
   if (event.type === 'spawned_cards') {
     return (
