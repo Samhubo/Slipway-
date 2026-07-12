@@ -270,6 +270,10 @@ export class SessionManager {
                     auto: card.auto === 1,
                     chainOrder: order++,
                     account: card.account,
+                    // Children build on the same model/effort the user chose for
+                    // the spec — otherwise they fall back to the account default.
+                    model: card.model ?? undefined,
+                    effort: card.effort ?? undefined,
                   });
                   this.hub.broadcast('card_update', c);
                   return c.title;
