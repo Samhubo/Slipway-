@@ -2228,7 +2228,12 @@ function BridgeVoice({
     setNote('Warming up the on-device model (first run downloads ~40 MB)…');
     const { pipeline, env } = await import('@huggingface/transformers');
     env.allowLocalModels = false;
-    const t = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny.en');
+    // Pin dtype to q8. The default picks a 4-bit (q4) decoder whose MatMulNBits
+    // op the onnxruntime-web WASM backend can't load ("Missing required scale"),
+    // which crashes session creation. q8 is well-supported and still small.
+    const t = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny.en', {
+      dtype: { encoder_model: 'fp32', decoder_model_merged: 'q8' },
+    });
     transcriberRef.current = t;
     setNote(null);
     return t;
