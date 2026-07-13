@@ -21,6 +21,23 @@ const MODEL_MAP: Record<string, string> = {
 
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
+// How many roster members of a single swarm may run at once. Ordinary
+// autopilot chains stay sequential; only swarms fan out.
+const SWARM_CONCURRENCY = 4;
+
+// Planner cards read + decompose but never modify or merge: the Spec Coach
+// (sequential chain) and the Swarm Coordinator (parallel roster).
+function isPlanner(card: Card): boolean {
+  return card.kind === 'spec' || card.kind === 'swarm';
+}
+
+const SWARM_ROLES = new Set(['builder', 'scout', 'reviewer']);
+/** Coerce a coordinator-supplied role to a known one; default to builder. */
+function normalizeRole(role: string | undefined): string {
+  const r = role?.trim().toLowerCase();
+  return r && SWARM_ROLES.has(r) ? r : 'builder';
+}
+
 /** Runs one Claude Agent SDK session per card, streaming every SDK message
  *  into the event log and out to connected UIs. Cards in a git repo get an
  *  isolated worktree so any number can run in parallel. After each session the
@@ -28,6 +45,9 @@ type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
  *  back to the agent for a bounded number of retries. */
 export class SessionManager {
   private running = new Map<string, AbortController>();
+  // Directives sent to a card while it is running: applied at the next turn
+  // boundary (once the card parks in review/failed), never mid-merge.
+  private steerQueue = new Map<string, string>();
 
   constructor(
     private db: Db,
@@ -43,6 +63,24 @@ export class SessionManager {
 
   stop(cardId: string) {
     this.running.get(cardId)?.abort();
+  }
+
+  /** Send a directive to a card. If it is idle (parked in review/failed) the
+   *  directive resumes its session immediately; if it is running the directive
+   *  is queued and applied when the card next parks (never mid-merge). Returns
+   *  how the directive was handled. */
+  steer(cardId: string, text: string): 'resumed' | 'queued' | 'skipped' {
+    const card = this.db.getCard(cardId);
+    if (!card) return 'skipped';
+    if (this.running.has(cardId)) {
+      this.steerQueue.set(cardId, text);
+      return 'queued';
+    }
+    if (card.status === 'review' || card.status === 'failed') {
+      void this.start(card, text);
+      return 'resumed';
+    }
+    return 'skipped';
   }
 
   /** promptOverride is used by Send Back: the reviewer's comment continues the
@@ -81,8 +119,9 @@ export class SessionManager {
       }
       this.updateCard(card.id, { status: 'running', started_at: Date.now(), finished_at: null });
 
-      // Spec cards only talk and read — no verify pipeline, no summary.
-      const verifyConfig = card.kind === 'spec' ? null : loadVerifyConfig(this.projectDir);
+      // Planner cards (spec / swarm coordinator) only talk and read — no verify
+      // pipeline, no summary, no merge.
+      const verifyConfig = isPlanner(card) ? null : loadVerifyConfig(this.projectDir);
       const maxRetries = verifyConfig?.retries ?? 2;
       let prompt = promptOverride ?? card.prompt;
       let sessionFailed = false;
@@ -118,7 +157,7 @@ export class SessionManager {
         !abort.signal.aborted &&
         verified &&
         diff.trim() !== '' &&
-        card.kind !== 'spec' &&
+        !isPlanner(card) &&
         (card.auto === 1 || reviewerEnabled(this.projectDir));
       if (wantReviewer) {
         emit('review_start', {});
@@ -126,14 +165,14 @@ export class SessionManager {
         if (verdict) emit('agent_review', verdict);
       }
 
-      // Spec cards produce conversation + spawned cards, never a merge — an
-      // autopilot spec closes itself once it has actually delivered its cards
+      // Planner cards produce conversation + spawned cards, never a merge — an
+      // autopilot planner closes itself once it has actually delivered its cards
       // (not while it is still waiting for answers to its questions).
-      const specDelivered = card.kind === 'spec' && this.db.countChildren(card.id) > 0;
-      const restingStatus = sessionFailed ? 'failed' : card.auto === 1 && specDelivered ? 'done' : 'review';
+      const plannerDelivered = isPlanner(card) && this.db.countChildren(card.id) > 0;
+      const restingStatus = sessionFailed ? 'failed' : card.auto === 1 && plannerDelivered ? 'done' : 'review';
       this.updateCard(card.id, { status: restingStatus, finished_at: Date.now() });
 
-      if (!sessionFailed && diff.trim() && card.kind !== 'spec') {
+      if (!sessionFailed && diff.trim() && !isPlanner(card)) {
         const title = verified ? card.title : `${card.title} (verification still failing)`;
         void summarizeDiff(this.projectDir, title, diff).then((summary) => {
           if (summary) this.updateCard(card.id, { summary });
@@ -154,11 +193,35 @@ export class SessionManager {
       this.running.delete(card.id);
     }
 
+    // A directive that arrived mid-run is applied now the card has parked —
+    // but only if it parked for attention (review/failed), never after a clean
+    // auto-merge, so steering can't disturb completed work.
+    const steer = this.steerQueue.get(card.id);
+    if (steer) {
+      this.steerQueue.delete(card.id);
+      const fresh = this.db.getCard(card.id);
+      if (fresh && (fresh.status === 'review' || fresh.status === 'failed')) {
+        await this.start(fresh, steer);
+        return;
+      }
+    }
+
     // A rejected autopilot card retries once with the reviewer's notes; this
     // must happen after the finally above releases the running lock.
     if (retryPrompt) {
       const fresh = this.db.getCard(card.id);
       if (fresh) await this.start(fresh, retryPrompt);
+      return;
+    }
+
+    // Swarm advancement: whenever a roster member fully settles (merged, parked
+    // in review, or failed) the scheduler re-evaluates — refilling freed slots
+    // and, once a wave is done, starting the next one (e.g. the reviewer). Also
+    // covers a member that parked in Review without an auto-merge.
+    const settled = this.db.getCard(card.id);
+    if (settled && !this.running.has(settled.id) && settled.parent_id) {
+      const parent = this.db.getCard(settled.parent_id);
+      if (parent?.kind === 'swarm') this.dispatchSwarm(parent.id, emit);
     }
   }
 
@@ -170,10 +233,14 @@ export class SessionManager {
     verdict: ReviewVerdict | null,
     emit: Emit
   ): Promise<string | null> {
-    if (card.kind === 'spec') {
+    if (isPlanner(card)) {
       // Still in the question phase: wait for the user's answers instead of
-      // declaring an empty chain finished.
-      if (this.db.countChildren(card.id) > 0) this.dispatchNext(card.id, emit);
+      // declaring an empty chain finished. Once cards are delivered, kick the
+      // roster — swarms fan out in parallel waves, chains run one at a time.
+      if (this.db.countChildren(card.id) > 0) {
+        if (card.kind === 'swarm') this.dispatchSwarm(card.id, emit);
+        else this.dispatchNext(card.id, emit);
+      }
       return null;
     }
     if (!verified) return null; // vibe check exhausted its own retries: human's turn
@@ -200,7 +267,12 @@ export class SessionManager {
       emit('error', { message: `Autopilot could not merge: ${err instanceof Error ? err.message : err}` });
       return null; // stays in Review with its diff intact
     }
-    if (card.parent_id) this.dispatchNext(card.parent_id, emit);
+    // Roster members of a swarm are advanced by the parallel scheduler (see the
+    // start() finalizer); only sequential chains step forward from here.
+    if (card.parent_id) {
+      const parent = this.db.getCard(card.parent_id);
+      if (parent && parent.kind !== 'swarm') this.dispatchNext(card.parent_id, emit);
+    }
     return null;
   }
 
@@ -211,6 +283,32 @@ export class SessionManager {
       void this.start(next);
     } else {
       emit('chain_done', {});
+    }
+  }
+
+  /** Parallel roster scheduler. Launches every un-dispatched card of the swarm's
+   *  lowest active wave, up to SWARM_CONCURRENCY in flight at once. Re-invoked
+   *  each time a member settles, so freed slots refill and — once a wave is fully
+   *  settled — the next wave (e.g. the reviewer) begins. Idempotent: it never
+   *  re-dispatches a card that is already running. */
+  private dispatchSwarm(parentId: string, emit: Emit) {
+    const kids = this.db.childrenOf(parentId);
+    const active = kids.filter((k) => k.status === 'backlog' || k.status === 'running');
+    if (active.length === 0) {
+      emit('swarm_done', {});
+      return;
+    }
+    const wave = Math.min(...active.map((k) => k.chain_order ?? 0));
+    const inFlight = kids.filter((k) => this.running.has(k.id)).length;
+    let slots = SWARM_CONCURRENCY - inFlight;
+    const pending = active.filter(
+      (k) => (k.chain_order ?? 0) === wave && k.status === 'backlog' && !this.running.has(k.id)
+    );
+    for (const child of pending) {
+      if (slots <= 0) break;
+      slots--;
+      emit('swarm_dispatch', { id: child.id, title: child.title, role: child.role, wave });
+      void this.start(child);
     }
   }
 
@@ -230,8 +328,9 @@ export class SessionManager {
         permissionMode: card.permission_mode as PermissionMode,
         ...(card.model ? { model: MODEL_MAP[card.model] ?? card.model } : {}),
         ...(card.effort ? { effort: card.effort as Effort } : {}),
-        // Spec Coach must not modify anything: read-only tool set.
-        ...(card.kind === 'spec' ? { allowedTools: ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'] } : {}),
+        // Planner cards (Spec Coach / Swarm Coordinator) must not modify
+        // anything: read-only tool set.
+        ...(isPlanner(card) ? { allowedTools: ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'] } : {}),
         settingSources: ['user', 'project'],
         abortController: abort,
         ...(card.session_id ? { resume: card.session_id } : {}),
@@ -251,36 +350,55 @@ export class SessionManager {
       if (message.type === 'system' && message.subtype === 'init') {
         this.updateCard(card.id, { session_id: message.session_id });
       }
-      // Spec Coach hands off implementation work as a ```slipway-cards``` JSON
-      // block — turn each entry into a real backlog card.
-      if (card.kind === 'spec' && message.type === 'assistant') {
+      // Planners hand off work as a ```slipway-cards``` JSON block — turn each
+      // entry into a real backlog card. The Spec Coach builds a sequential chain
+      // (chain_order = build order); the Swarm Coordinator assigns each member a
+      // role and a wave (parallel within a wave, waves run in order so the
+      // reviewer lands after the builders).
+      if (isPlanner(card) && message.type === 'assistant') {
+        const swarm = card.kind === 'swarm';
         for (const block of message.message?.content ?? []) {
           if (block.type !== 'text') continue;
           for (const match of block.text.matchAll(/```slipway-cards\s*([\s\S]*?)```/g)) {
             try {
-              const specs = JSON.parse(match[1]) as { title?: string; prompt?: string }[];
+              const specs = JSON.parse(match[1]) as {
+                title?: string;
+                prompt?: string;
+                role?: string;
+                wave?: number;
+              }[];
               let order = this.db.countChildren(card.id);
               const created = specs
                 .filter((s) => s.prompt?.trim())
                 .map((s) => {
+                  const role = swarm ? normalizeRole(s.role) : undefined;
+                  // Wave: honour an explicit number, else reviewers run last.
+                  const wave = swarm
+                    ? typeof s.wave === 'number'
+                      ? s.wave
+                      : role === 'reviewer'
+                        ? 1
+                        : 0
+                    : order++;
                   const c = this.db.createCard({
                     title: s.title?.trim() || s.prompt!.trim().slice(0, 60),
                     prompt: s.prompt!.trim(),
                     parentId: card.id,
+                    role,
                     auto: card.auto === 1,
-                    chainOrder: order++,
+                    chainOrder: wave,
                     account: card.account,
                     // Children build on the same model/effort the user chose for
-                    // the spec — otherwise they fall back to the account default.
+                    // the planner — otherwise they fall back to the account default.
                     model: card.model ?? undefined,
                     effort: card.effort ?? undefined,
                   });
                   this.hub.broadcast('card_update', c);
                   return c.title;
                 });
-              if (created.length) emit('spawned_cards', { titles: created, auto: card.auto === 1 });
+              if (created.length) emit('spawned_cards', { titles: created, auto: card.auto === 1, swarm });
             } catch {
-              emit('error', { message: 'Spec Coach produced an unparseable slipway-cards block' });
+              emit('error', { message: 'Planner produced an unparseable slipway-cards block' });
             }
           }
         }

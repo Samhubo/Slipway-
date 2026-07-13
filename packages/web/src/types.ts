@@ -12,9 +12,11 @@ export interface Card {
   model: string | null;
   effort: string | null;
   kind: string;
+  role: string | null;
   account: string;
   auto: number;
   parent_id: string | null;
+  chain_order: number | null;
   started_at: number | null;
   finished_at: number | null;
   created_at: number;

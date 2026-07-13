@@ -5,3 +5,9 @@ allowBuilds:
   esbuild: true
   electron: true
   "@anthropic-ai/claude-agent-sdk": true
+  node-pty: true
+  # Voice STT runs in the browser via onnxruntime-web (WASM); the Node-side
+  # native builds transformers.js pulls in are unused, so skip compiling them.
+  onnxruntime-node: false
+  protobufjs: false
+  sharp: false

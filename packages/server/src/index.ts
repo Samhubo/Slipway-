@@ -16,6 +16,8 @@ import { getModels } from './models.js';
 import { listAccounts, createAccount, deleteAccount, openLoginTerminal } from './accounts.js';
 import { detectRunInfo } from './runinfo.js';
 import { openTerminal } from './terminal.js';
+import { detectTools, startPty } from './pty.js';
+import type { IPty } from 'node-pty';
 import { readFileSync, existsSync as fsExistsSync } from 'node:fs';
 
 export interface ServerOptions {
@@ -42,6 +44,43 @@ Step 2 (after the user answers): Reply with
 \`\`\`
 
 Each card prompt must be fully self-contained (repeat the relevant spec decisions inside it — the implementing agent will not see this conversation). If the user's answers raise a critical new question, ask it instead and wait again.`;
+}
+
+interface RosterShape {
+  builders: number;
+  scouts: number;
+  reviewer: boolean;
+}
+
+/** The Swarm Coordinator: reads the repo, decomposes the mission, and hands the
+ *  roster off as a slipway-cards block carrying a role and wave per member.
+ *  Unlike the Spec Coach it does not stop to ask questions — a swarm launches
+ *  straight into parallel work. */
+function swarmCoordinatorPrompt(mission: string, roster: RosterShape): string {
+  const wants: string[] = [];
+  if (roster.builders > 0) wants.push(`${roster.builders} builder(s)`);
+  if (roster.scouts > 0) wants.push(`${roster.scouts} scout(s)`);
+  if (roster.reviewer) wants.push('1 reviewer');
+  return `You are Slipway's Swarm Coordinator. The mission is:
+
+"${mission}"
+
+You may read the project to understand it, but you must NOT write, edit, or create any files yourself — you decompose and delegate. Your crew: ${wants.join(', ') || 'builders as needed'}.
+
+Read what you need, then reply with a short plan followed by a fenced code block tagged exactly \`slipway-cards\` containing a JSON array — one object per crew member:
+
+\`\`\`slipway-cards
+[
+  {"role": "scout",   "wave": 0, "title": "Map the Stripe integration points", "prompt": "Investigate and report ... (read-only reconnaissance)"},
+  {"role": "builder", "wave": 0, "title": "Checkout API", "prompt": "Implement ..."},
+  {"role": "reviewer","wave": 1, "title": "Review the billing changes", "prompt": "Review the merged work for ..."}
+]
+\`\`\`
+
+Rules:
+- role is one of: builder, scout, reviewer. Match the crew requested above.
+- wave is an integer. Members in the same wave run IN PARALLEL; higher waves start only after lower waves finish. Put independent builders and all scouts in wave 0; put any reviewer in the final wave so it inspects completed work.
+- Each prompt must be fully self-contained (repeat the relevant mission context — the crew member will not see this conversation) and describe a focused, independently-mergeable slice. Avoid two builders editing the same files in the same wave.`;
 }
 
 function webDistDir(): string | null {
@@ -88,7 +127,68 @@ export async function startServer(
 
   app.get('/ws', { websocket: true }, (socket) => {
     hub.addClient(socket);
+    // Terminal-grid panes: each connection owns its own PTYs, keyed by paneId,
+    // and they are torn down when the socket closes (a refresh starts fresh).
+    const ptys = new Map<string, IPty>();
+    const send = (type: string, data: unknown) => {
+      if (socket.readyState === socket.OPEN) socket.send(JSON.stringify({ type, data }));
+    };
+    socket.on('message', (raw: Buffer) => {
+      let m: { t?: string; paneId?: string; tool?: string; data?: string; cols?: number; rows?: number };
+      try {
+        m = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (!m.t || !m.paneId) return;
+      const paneId = m.paneId;
+      if (m.t === 'pty_start') {
+        if (ptys.has(paneId)) return;
+        try {
+          const p = startPty(m.tool ?? 'shell', projectDir, m.cols ?? 80, m.rows ?? 24);
+          ptys.set(paneId, p);
+          p.onData((chunk) => send('pty_data', { paneId, chunk }));
+          p.onExit(({ exitCode }) => {
+            ptys.delete(paneId);
+            send('pty_exit', { paneId, code: exitCode });
+          });
+        } catch (err) {
+          send('pty_exit', { paneId, code: -1, error: err instanceof Error ? err.message : String(err) });
+        }
+      } else if (m.t === 'pty_input') {
+        ptys.get(paneId)?.write(m.data ?? '');
+      } else if (m.t === 'pty_resize') {
+        try {
+          ptys.get(paneId)?.resize(m.cols ?? 80, m.rows ?? 24);
+        } catch {
+          // pane already gone
+        }
+      } else if (m.t === 'pty_kill') {
+        const p = ptys.get(paneId);
+        if (p) {
+          try {
+            p.kill();
+          } catch {
+            // already dead
+          }
+          ptys.delete(paneId);
+        }
+      }
+    });
+    socket.on('close', () => {
+      for (const p of ptys.values()) {
+        try {
+          p.kill();
+        } catch {
+          // already dead
+        }
+      }
+      ptys.clear();
+    });
   });
+
+  // Which coding CLIs are installed — the terminal grid disables the rest.
+  app.get('/api/tools', async () => detectTools());
 
   // Preview proxy (started after listen, once the real port is known): mirrors
   // the project's dev server with the Lens overlay injected. Configured via
@@ -192,6 +292,71 @@ export async function startServer(
     hub.broadcast('card_update', card);
     return card;
   });
+
+  // Launch a swarm: one coordinator card (kind 'swarm', autopilot) decomposes
+  // the mission into a roster of child cards that the parallel scheduler runs.
+  app.post<{
+    Body: {
+      brief?: string;
+      roster?: { builders?: number; scouts?: number; reviewer?: boolean };
+      model?: string;
+      effort?: string;
+      account?: string;
+      mode?: string;
+    };
+  }>('/api/swarms', async (req, reply) => {
+    const { brief, roster, model, effort, account, mode } = req.body ?? {};
+    const mission = brief?.trim();
+    if (!mission) return reply.code(400).send({ error: 'brief is required' });
+    const shape = {
+      builders: Math.max(0, Math.min(6, Math.round(roster?.builders ?? 3))),
+      scouts: Math.max(0, Math.min(4, Math.round(roster?.scouts ?? 0))),
+      reviewer: roster?.reviewer ?? true,
+    };
+    const card = db.createCard({
+      title: mission.slice(0, 60),
+      prompt: swarmCoordinatorPrompt(mission, shape),
+      permissionMode: mode || undefined,
+      model: model || undefined,
+      effort: effort || undefined,
+      kind: 'swarm',
+      role: 'coordinator',
+      account: account || undefined,
+      auto: true,
+    });
+    hub.broadcast('card_update', card);
+    void sessions.start(card);
+    return card;
+  });
+
+  // Direct a whole swarm at once: broadcast a directive to every roster member.
+  // `pause` stops all running members; otherwise the message is steered to each
+  // (running members pick it up when they next park; idle ones resume now).
+  app.post<{ Params: { id: string }; Body: { message?: string; pause?: boolean } }>(
+    '/api/swarms/:id/broadcast',
+    async (req, reply) => {
+      const coordinator = db.getCard(req.params.id);
+      if (!coordinator || coordinator.kind !== 'swarm') {
+        return reply.code(404).send({ error: 'swarm not found' });
+      }
+      const roster = db.childrenOf(coordinator.id);
+      if (req.body?.pause) {
+        let stopped = 0;
+        for (const c of roster) {
+          if (sessions.isRunning(c.id)) {
+            sessions.stop(c.id);
+            stopped++;
+          }
+        }
+        return { action: 'pause', stopped };
+      }
+      const message = req.body?.message?.trim();
+      if (!message) return reply.code(400).send({ error: 'message is required' });
+      const result = { resumed: 0, queued: 0, skipped: 0 };
+      for (const c of roster) result[sessions.steer(c.id, message)]++;
+      return { action: 'directive', ...result };
+    }
+  );
 
   app.get('/api/usage', async () => (await getUsage()) ?? { subscription: null, limits: [] });
 

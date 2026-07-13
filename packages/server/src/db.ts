@@ -19,11 +19,12 @@ export interface Card {
   session_id: string | null;
   model: string | null;
   effort: string | null;
-  kind: string; // 'task' | 'spec'
+  kind: string; // 'task' | 'spec' | 'swarm'
+  role: string | null; // swarm role: 'coordinator' | 'builder' | 'scout' | 'reviewer'
   account: string; // 'auto' | 'default' | account name
-  parent_id: string | null; // spec card that spawned this one
+  parent_id: string | null; // spec/swarm card that spawned this one
   auto: number; // 1 = autopilot: auto-dispatch, reviewer-gate, auto-accept
-  chain_order: number | null;
+  chain_order: number | null; // sequential build order; for swarms, the wave/tier index
   auto_retries: number;
   started_at: number | null;
   finished_at: number | null;
@@ -83,6 +84,7 @@ export class Db {
       'ALTER TABLE cards ADD COLUMN auto INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE cards ADD COLUMN chain_order INTEGER',
       'ALTER TABLE cards ADD COLUMN auto_retries INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE cards ADD COLUMN role TEXT',
     ]) {
       try {
         this.db.exec(ddl);
@@ -99,6 +101,7 @@ export class Db {
     model?: string;
     effort?: string;
     kind?: string;
+    role?: string;
     account?: string;
     parentId?: string;
     auto?: boolean;
@@ -120,6 +123,7 @@ export class Db {
       model: input.model ?? null,
       effort: input.effort ?? null,
       kind: input.kind ?? 'task',
+      role: input.role ?? null,
       account: input.account ?? 'auto',
       parent_id: input.parentId ?? null,
       auto: input.auto ? 1 : 0,
@@ -132,8 +136,8 @@ export class Db {
     };
     this.db
       .prepare(
-        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, kind, account, parent_id, auto, chain_order, auto_retries, created_at, updated_at)
-         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @kind, @account, @parent_id, @auto, @chain_order, @auto_retries, @created_at, @updated_at)`
+        `INSERT INTO cards (id, title, prompt, status, permission_mode, model, effort, kind, role, account, parent_id, auto, chain_order, auto_retries, created_at, updated_at)
+         VALUES (@id, @title, @prompt, @status, @permission_mode, @model, @effort, @kind, @role, @account, @parent_id, @auto, @chain_order, @auto_retries, @created_at, @updated_at)`
       )
       .run(card);
     return card;
@@ -150,7 +154,7 @@ export class Db {
   updateCard(id: string, fields: Partial<Card>): Card | undefined {
     const allowed = [
       'status', 'branch', 'worktree', 'base_branch', 'summary', 'cost_usd', 'permission_mode',
-      'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at', 'account', 'auto_retries',
+      'prompt', 'title', 'session_id', 'model', 'effort', 'started_at', 'finished_at', 'account', 'auto_retries', 'role',
     ];
     const keys = Object.keys(fields).filter((k) => allowed.includes(k));
     if (keys.length === 0) return this.getCard(id);
@@ -187,6 +191,43 @@ export class Db {
   countChildren(parentId: string): number {
     const row = this.db.prepare('SELECT COUNT(*) AS n FROM cards WHERE parent_id = ?').get(parentId) as { n: number };
     return row.n;
+  }
+
+  /** All roster cards of a swarm/spec, in wave then creation order. */
+  childrenOf(parentId: string): Card[] {
+    return this.db
+      .prepare('SELECT * FROM cards WHERE parent_id = ? ORDER BY chain_order ASC, created_at ASC')
+      .all(parentId) as Card[];
+  }
+
+  /** The lowest wave (chain_order) that still has un-dispatched roster cards,
+   *  or null when every wave has been launched. */
+  lowestPendingWave(parentId: string): number | null {
+    const row = this.db
+      .prepare(
+        "SELECT MIN(chain_order) AS w FROM cards WHERE parent_id = ? AND status = 'backlog'"
+      )
+      .get(parentId) as { w: number | null };
+    return row.w;
+  }
+
+  /** Roster cards of a given wave still waiting to start. */
+  pendingInWave(parentId: string, wave: number): Card[] {
+    return this.db
+      .prepare(
+        "SELECT * FROM cards WHERE parent_id = ? AND status = 'backlog' AND chain_order = ? ORDER BY created_at ASC"
+      )
+      .all(parentId, wave) as Card[];
+  }
+
+  /** True once no roster card of this swarm is still backlog or running. */
+  waveInFlight(parentId: string, wave: number): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM cards WHERE parent_id = ? AND chain_order = ? AND status IN ('backlog','running')"
+      )
+      .get(parentId, wave) as { n: number };
+    return row.n > 0;
   }
 
   deleteCard(id: string): void {
