@@ -5,6 +5,12 @@ import { randomUUID } from 'node:crypto';
 
 export type CardStatus = 'backlog' | 'running' | 'review' | 'done' | 'failed';
 
+// A swarm's roster is materialised on the board the moment the swarm launches,
+// so the whole crew is visible while the coordinator plans. Members carry this
+// prompt until the coordinator assigns them a real task; the scheduler never
+// dispatches a member still holding it.
+export const SWARM_PLACEHOLDER = 'Awaiting a task assignment from the coordinator.';
+
 export interface Card {
   id: string;
   title: string;

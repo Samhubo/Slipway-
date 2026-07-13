@@ -1,5 +1,6 @@
 import { query, type PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import type { Db, Card } from './db.js';
+import { SWARM_PLACEHOLDER } from './db.js';
 import type { Hub } from './hub.js';
 import { workingTreeDiff, branchDiff, isGitRepo } from './git.js';
 import { WorktreeManager, MergeConflictError, conflictResolvePrompt } from './worktrees.js';
@@ -165,10 +166,15 @@ export class SessionManager {
         if (verdict) emit('agent_review', verdict);
       }
 
-      // Planner cards produce conversation + spawned cards, never a merge — an
-      // autopilot planner closes itself once it has actually delivered its cards
-      // (not while it is still waiting for answers to its questions).
-      const plannerDelivered = isPlanner(card) && this.db.countChildren(card.id) > 0;
+      // Planner cards produce conversation + delegated cards, never a merge — an
+      // autopilot planner closes itself once it has actually delivered its work
+      // (not while it is still waiting for answers). For a swarm that means the
+      // crew has been assigned real tasks (its members no longer hold the
+      // placeholder); for a spec, that any child cards were created.
+      const plannerDelivered =
+        card.kind === 'swarm'
+          ? this.db.childrenOf(card.id).some((c) => c.prompt !== SWARM_PLACEHOLDER)
+          : card.kind === 'spec' && this.db.countChildren(card.id) > 0;
       const restingStatus = sessionFailed ? 'failed' : card.auto === 1 && plannerDelivered ? 'done' : 'review';
       this.updateCard(card.id, { status: restingStatus, finished_at: Date.now() });
 
@@ -234,12 +240,13 @@ export class SessionManager {
     emit: Emit
   ): Promise<string | null> {
     if (isPlanner(card)) {
-      // Still in the question phase: wait for the user's answers instead of
-      // declaring an empty chain finished. Once cards are delivered, kick the
-      // roster — swarms fan out in parallel waves, chains run one at a time.
-      if (this.db.countChildren(card.id) > 0) {
-        if (card.kind === 'swarm') this.dispatchSwarm(card.id, emit);
-        else this.dispatchNext(card.id, emit);
+      // Once work is delivered, kick the roster — swarms fan out in parallel
+      // waves, chains run one at a time. Until then (e.g. the planner is still
+      // asking questions) leave it be.
+      if (card.kind === 'swarm') {
+        this.dispatchSwarm(card.id, emit); // no-op while members still hold the placeholder
+      } else if (this.db.countChildren(card.id) > 0) {
+        this.dispatchNext(card.id, emit);
       }
       return null;
     }
@@ -292,14 +299,17 @@ export class SessionManager {
    *  settled — the next wave (e.g. the reviewer) begins. Idempotent: it never
    *  re-dispatches a card that is already running. */
   private dispatchSwarm(parentId: string, emit: Emit) {
-    const kids = this.db.childrenOf(parentId);
-    const active = kids.filter((k) => k.status === 'backlog' || k.status === 'running');
+    // Only members the coordinator has actually assigned are "real" work; a
+    // member still holding the placeholder is waiting and is never dispatched.
+    const real = this.db.childrenOf(parentId).filter((k) => k.prompt !== SWARM_PLACEHOLDER);
+    if (real.length === 0) return; // crew not assigned yet — nothing to do
+    const active = real.filter((k) => k.status === 'backlog' || k.status === 'running');
     if (active.length === 0) {
       emit('swarm_done', {});
       return;
     }
     const wave = Math.min(...active.map((k) => k.chain_order ?? 0));
-    const inFlight = kids.filter((k) => this.running.has(k.id)).length;
+    const inFlight = real.filter((k) => this.running.has(k.id)).length;
     let slots = SWARM_CONCURRENCY - inFlight;
     const pending = active.filter(
       (k) => (k.chain_order ?? 0) === wave && k.status === 'backlog' && !this.running.has(k.id)
@@ -310,6 +320,73 @@ export class SessionManager {
       emit('swarm_dispatch', { id: child.id, title: child.title, role: child.role, wave });
       void this.start(child);
     }
+  }
+
+  /** Assign the coordinator's tasks onto the crew already on the board, matched
+   *  by role and in order. Extra tasks become new members; crew the coordinator
+   *  left unassigned are removed. Returns the titles it settled. */
+  private assignSwarmTasks(
+    card: Card,
+    specs: { title?: string; prompt?: string; role?: string }[]
+  ): string[] {
+    const pool: Record<string, Card[]> = {};
+    for (const c of this.db.childrenOf(card.id)) {
+      if (c.prompt === SWARM_PLACEHOLDER) (pool[c.role ?? 'builder'] ??= []).push(c);
+    }
+    const titles: string[] = [];
+    for (const s of specs) {
+      const role = normalizeRole(s.role);
+      const prompt = s.prompt!.trim();
+      const title = s.title?.trim() || prompt.slice(0, 60);
+      const ph = (pool[role] ?? []).shift();
+      if (ph) {
+        this.updateCard(ph.id, { title, prompt });
+      } else {
+        const c = this.db.createCard({
+          title,
+          prompt,
+          parentId: card.id,
+          role,
+          auto: card.auto === 1,
+          chainOrder: role === 'reviewer' ? 1 : 0,
+          account: card.account,
+          model: card.model ?? undefined,
+          effort: card.effort ?? undefined,
+        });
+        this.hub.broadcast('card_update', c);
+      }
+      titles.push(title);
+    }
+    // Trim crew the coordinator never gave a task to.
+    for (const leftovers of Object.values(pool)) {
+      for (const ph of leftovers) {
+        this.db.deleteCard(ph.id);
+        this.hub.broadcast('card_removed', { id: ph.id });
+      }
+    }
+    return titles;
+  }
+
+  /** Spec Coach path: create a sequential chain of new cards in build order. */
+  private createChainCards(card: Card, specs: { title?: string; prompt?: string }[]): string[] {
+    let order = this.db.countChildren(card.id);
+    const titles: string[] = [];
+    for (const s of specs) {
+      const prompt = s.prompt!.trim();
+      const c = this.db.createCard({
+        title: s.title?.trim() || prompt.slice(0, 60),
+        prompt,
+        parentId: card.id,
+        auto: card.auto === 1,
+        chainOrder: order++,
+        account: card.account,
+        model: card.model ?? undefined,
+        effort: card.effort ?? undefined,
+      });
+      this.hub.broadcast('card_update', c);
+      titles.push(c.title);
+    }
+    return titles;
   }
 
   /** One SDK session (or resumed continuation). Returns true if it errored. */
@@ -350,53 +427,22 @@ export class SessionManager {
       if (message.type === 'system' && message.subtype === 'init') {
         this.updateCard(card.id, { session_id: message.session_id });
       }
-      // Planners hand off work as a ```slipway-cards``` JSON block — turn each
-      // entry into a real backlog card. The Spec Coach builds a sequential chain
-      // (chain_order = build order); the Swarm Coordinator assigns each member a
-      // role and a wave (parallel within a wave, waves run in order so the
-      // reviewer lands after the builders).
+      // Planners hand off work as a ```slipway-cards``` JSON block. The Spec
+      // Coach *creates* a sequential chain of new cards; the Swarm Coordinator
+      // *assigns* tasks onto the crew already materialised on the board.
       if (isPlanner(card) && message.type === 'assistant') {
-        const swarm = card.kind === 'swarm';
         for (const block of message.message?.content ?? []) {
           if (block.type !== 'text') continue;
           for (const match of block.text.matchAll(/```slipway-cards\s*([\s\S]*?)```/g)) {
             try {
-              const specs = JSON.parse(match[1]) as {
-                title?: string;
-                prompt?: string;
-                role?: string;
-                wave?: number;
-              }[];
-              let order = this.db.countChildren(card.id);
-              const created = specs
-                .filter((s) => s.prompt?.trim())
-                .map((s) => {
-                  const role = swarm ? normalizeRole(s.role) : undefined;
-                  // Wave: honour an explicit number, else reviewers run last.
-                  const wave = swarm
-                    ? typeof s.wave === 'number'
-                      ? s.wave
-                      : role === 'reviewer'
-                        ? 1
-                        : 0
-                    : order++;
-                  const c = this.db.createCard({
-                    title: s.title?.trim() || s.prompt!.trim().slice(0, 60),
-                    prompt: s.prompt!.trim(),
-                    parentId: card.id,
-                    role,
-                    auto: card.auto === 1,
-                    chainOrder: wave,
-                    account: card.account,
-                    // Children build on the same model/effort the user chose for
-                    // the planner — otherwise they fall back to the account default.
-                    model: card.model ?? undefined,
-                    effort: card.effort ?? undefined,
-                  });
-                  this.hub.broadcast('card_update', c);
-                  return c.title;
-                });
-              if (created.length) emit('spawned_cards', { titles: created, auto: card.auto === 1, swarm });
+              const specs = (
+                JSON.parse(match[1]) as { title?: string; prompt?: string; role?: string; wave?: number }[]
+              ).filter((s) => s.prompt?.trim());
+              const titles =
+                card.kind === 'swarm'
+                  ? this.assignSwarmTasks(card, specs)
+                  : this.createChainCards(card, specs);
+              if (titles.length) emit('spawned_cards', { titles, auto: card.auto === 1, swarm: card.kind === 'swarm' });
             } catch {
               emit('error', { message: 'Planner produced an unparseable slipway-cards block' });
             }

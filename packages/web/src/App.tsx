@@ -1475,7 +1475,7 @@ function SwarmSurface(props: SwarmProps) {
         {coordinator && (
           <div className="flex items-center gap-3 min-w-0">
             <span className="font-display font-semibold text-fg truncate">{coordinator.title}</span>
-            <StatusTag status={swarmStatus(roster.length ? roster : [coordinator])} />
+            <StatusTag status={swarmStatus([coordinator, ...roster])} />
           </div>
         )}
         <div className="ml-auto flex items-center gap-2 shrink-0">

@@ -4,7 +4,7 @@ import fastifyStatic from '@fastify/static';
 import { existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
-import { Db } from './db.js';
+import { Db, SWARM_PLACEHOLDER } from './db.js';
 import { Hub } from './hub.js';
 import { SessionManager } from './agents.js';
 import { WorktreeManager, MergeConflictError, conflictResolvePrompt } from './worktrees.js';
@@ -52,35 +52,36 @@ interface RosterShape {
   reviewer: boolean;
 }
 
-/** The Swarm Coordinator: reads the repo, decomposes the mission, and hands the
- *  roster off as a slipway-cards block carrying a role and wave per member.
- *  Unlike the Spec Coach it does not stop to ask questions — a swarm launches
- *  straight into parallel work. */
+/** The Swarm Coordinator: reads the repo, then assigns a focused task to each
+ *  member of a crew that has ALREADY been assembled on the board. It delegates,
+ *  never edits, and does not stop to ask questions — a swarm launches straight
+ *  into parallel work. */
 function swarmCoordinatorPrompt(mission: string, roster: RosterShape): string {
-  const wants: string[] = [];
-  if (roster.builders > 0) wants.push(`${roster.builders} builder(s)`);
-  if (roster.scouts > 0) wants.push(`${roster.scouts} scout(s)`);
-  if (roster.reviewer) wants.push('1 reviewer');
+  const crew: string[] = [];
+  for (let i = 1; i <= roster.builders; i++) crew.push(`Builder ${i} (role: builder)`);
+  for (let i = 1; i <= roster.scouts; i++) crew.push(`Scout ${i} (role: scout, read-only recon)`);
+  if (roster.reviewer) crew.push('Reviewer (role: reviewer, inspects the finished work)');
   return `You are Slipway's Swarm Coordinator. The mission is:
 
 "${mission}"
 
-You may read the project to understand it, but you must NOT write, edit, or create any files yourself — you decompose and delegate. Your crew: ${wants.join(', ') || 'builders as needed'}.
+Your crew is already assembled and waiting on the board:
+${crew.map((c) => `- ${c}`).join('\n')}
 
-Read what you need, then reply with a short plan followed by a fenced code block tagged exactly \`slipway-cards\` containing a JSON array — one object per crew member:
+You may read the project to understand it, but you must NOT write, edit, or create any files yourself — you assign and delegate. Read what you need, then reply with a short plan followed by a fenced code block tagged exactly \`slipway-cards\` containing a JSON array with EXACTLY ONE object per crew member, in the same order as listed above:
 
 \`\`\`slipway-cards
 [
-  {"role": "scout",   "wave": 0, "title": "Map the Stripe integration points", "prompt": "Investigate and report ... (read-only reconnaissance)"},
-  {"role": "builder", "wave": 0, "title": "Checkout API", "prompt": "Implement ..."},
-  {"role": "reviewer","wave": 1, "title": "Review the billing changes", "prompt": "Review the merged work for ..."}
+  {"role": "builder", "title": "Checkout API", "prompt": "Implement ..."},
+  {"role": "scout",   "title": "Map the integration points", "prompt": "Investigate and report ... (read-only)"},
+  {"role": "reviewer","title": "Review the changes", "prompt": "Review the merged work for ..."}
 ]
 \`\`\`
 
 Rules:
-- role is one of: builder, scout, reviewer. Match the crew requested above.
-- wave is an integer. Members in the same wave run IN PARALLEL; higher waves start only after lower waves finish. Put independent builders and all scouts in wave 0; put any reviewer in the final wave so it inspects completed work.
-- Each prompt must be fully self-contained (repeat the relevant mission context — the crew member will not see this conversation) and describe a focused, independently-mergeable slice. Avoid two builders editing the same files in the same wave.`;
+- Give exactly one entry per crew member above, matching its role. Do not add or drop members.
+- Builders and scouts work in parallel, so give each an independent, non-overlapping slice — avoid two builders editing the same files.
+- Each prompt must be fully self-contained: repeat the relevant mission context, because the crew member will not see this conversation. The reviewer inspects the completed work.`;
 }
 
 function webDistDir(): string | null {
@@ -293,8 +294,10 @@ export async function startServer(
     return card;
   });
 
-  // Launch a swarm: one coordinator card (kind 'swarm', autopilot) decomposes
-  // the mission into a roster of child cards that the parallel scheduler runs.
+  // Launch a swarm: a coordinator card (kind 'swarm', autopilot) plus the full
+  // roster, materialised up front so the whole crew shows on the board straight
+  // away. The coordinator then assigns each member a task; the scheduler runs
+  // them in parallel waves.
   app.post<{
     Body: {
       brief?: string;
@@ -325,6 +328,30 @@ export async function startServer(
       auto: true,
     });
     hub.broadcast('card_update', card);
+
+    // Materialise the crew immediately (builders + scouts in wave 0, reviewer in
+    // the final wave). Each holds a placeholder task until the coordinator
+    // assigns it real work.
+    const addMember = (role: string, label: string, wave: number) => {
+      const c = db.createCard({
+        title: label,
+        prompt: SWARM_PLACEHOLDER,
+        kind: 'task',
+        role,
+        parentId: card.id,
+        chainOrder: wave,
+        auto: true,
+        permissionMode: mode || undefined,
+        model: model || undefined,
+        effort: effort || undefined,
+        account: account || undefined,
+      });
+      hub.broadcast('card_update', c);
+    };
+    for (let i = 1; i <= shape.builders; i++) addMember('builder', `Builder ${i}`, 0);
+    for (let i = 1; i <= shape.scouts; i++) addMember('scout', `Scout ${i}`, 0);
+    if (shape.reviewer) addMember('reviewer', 'Reviewer', 1);
+
     void sessions.start(card);
     return card;
   });
