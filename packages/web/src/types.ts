@@ -65,9 +65,27 @@ export interface ModelOption {
   effortLevels: string[] | null;
 }
 
+export interface Memory {
+  name: string;
+  title: string;
+  category: string;
+  summary: string;
+  body: string;
+  links: string[];
+  created: number;
+  updated: number;
+}
+
+export interface MemoryGraph {
+  memories: Memory[];
+  links: { source: string; target: string }[];
+  orphans: string[];
+}
+
 export type WsMessage =
   | { type: 'card_update'; data: Card }
   | { type: 'card_removed'; data: { id: string } }
   | { type: 'event'; data: EventRow }
   | { type: 'permission_request'; data: PermissionRequest }
-  | { type: 'permission_resolved'; data: { id: string } };
+  | { type: 'permission_resolved'; data: { id: string } }
+  | { type: 'memory_update'; data: { name: string; removed?: boolean } };

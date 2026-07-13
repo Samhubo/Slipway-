@@ -8,6 +8,7 @@ import { CheckpointManager } from './checkpoints.js';
 import { summarizeDiff, reviewDiff, type ReviewVerdict } from './review.js';
 import { loadVerifyConfig, runVerify, reviewerEnabled } from './verify.js';
 import { accountConfigDir, pickLeastLoaded } from './accounts.js';
+import { memoryDigest, writeMemory } from './memory.js';
 
 type Emit = (type: string, payload: unknown) => void;
 
@@ -392,6 +393,9 @@ export class SessionManager {
   /** One SDK session (or resumed continuation). Returns true if it errored. */
   private async runOnce(card: Card, prompt: string, cwd: string, abort: AbortController, emit: Emit): Promise<boolean> {
     const configDir = accountConfigDir(card.account);
+    // The shared memory index rides along in the (cached) system prompt so every
+    // agent starts with what earlier work already learned.
+    const digest = memoryDigest(this.projectDir);
     const session = query({
       prompt,
       options: {
@@ -400,8 +404,9 @@ export class SessionManager {
           ? { env: { ...(process.env as Record<string, string>), CLAUDE_CONFIG_DIR: configDir } }
           : {}),
         // The claude_code preset injects environment context (cwd, platform,
-        // git status) — without it agents guess absolute paths.
-        systemPrompt: { type: 'preset', preset: 'claude_code' },
+        // git status) — without it agents guess absolute paths. The memory
+        // digest is appended (and cached) rather than re-sent each turn.
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: digest },
         permissionMode: card.permission_mode as PermissionMode,
         ...(card.model ? { model: MODEL_MAP[card.model] ?? card.model } : {}),
         ...(card.effort ? { effort: card.effort as Effort } : {}),
@@ -445,6 +450,33 @@ export class SessionManager {
               if (titles.length) emit('spawned_cards', { titles, auto: card.auto === 1, swarm: card.kind === 'swarm' });
             } catch {
               emit('error', { message: 'Planner produced an unparseable slipway-cards block' });
+            }
+          }
+        }
+      }
+      // Any card may contribute to shared memory via a ```slipway-memory``` block.
+      // The server writes it to the project-wide store (outside the worktree) so
+      // it is instantly available to every other agent.
+      if (message.type === 'assistant') {
+        for (const block of message.message?.content ?? []) {
+          if (block.type !== 'text') continue;
+          for (const match of block.text.matchAll(/```slipway-memory\s*([\s\S]*?)```/g)) {
+            try {
+              const raw = JSON.parse(match[1]) as
+                | { title?: string; category?: string; body?: string }
+                | { title?: string; category?: string; body?: string }[];
+              for (const entry of Array.isArray(raw) ? raw : [raw]) {
+                if (!entry.title?.trim() || !entry.body?.trim()) continue;
+                const mem = writeMemory(this.projectDir, {
+                  title: entry.title,
+                  category: entry.category,
+                  body: entry.body,
+                });
+                this.hub.broadcast('memory_update', { name: mem.name });
+                emit('memory_saved', { name: mem.name, title: mem.title, category: mem.category });
+              }
+            } catch {
+              // ignore a malformed memory block — never fail the card over it
             }
           }
         }

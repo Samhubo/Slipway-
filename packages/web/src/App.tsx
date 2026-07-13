@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import type { Account, Card, CardStatus, EventRow, ModelOption, PermissionRequest, WsMessage } from './types';
+import type { Account, Card, CardStatus, EventRow, Memory, MemoryGraph, ModelOption, PermissionRequest, WsMessage } from './types';
 
 const MODES = [
   { value: 'bypassPermissions', label: 'Auto (no prompts)' },
@@ -151,7 +151,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
-type Surface = 'launcher' | 'board' | 'swarm' | 'terminals' | 'bridge';
+type Surface = 'launcher' | 'board' | 'swarm' | 'terminals' | 'bridge' | 'memory';
 
 export default function App() {
   const [surface, setSurface] = useState<Surface>(
@@ -286,6 +286,9 @@ export default function App() {
         onGoToSwarm={() => setSurface('swarm')}
       />
     );
+  }
+  if (surface === 'memory') {
+    return <MemorySurface onHome={() => setSurface('launcher')} />;
   }
 
   return (
@@ -1227,6 +1230,14 @@ function EventItem({ event }: { event: EventRow }) {
   if (event.type === 'swarm_done') {
     return <div className="font-mono text-xs text-signal-done uppercase tracking-[0.12em]">Swarm complete — all crew settled</div>;
   }
+  if (event.type === 'memory_saved') {
+    return (
+      <div className="font-mono text-xs text-fg-dim">
+        Saved to memory: <span className="text-brass">{payload.title}</span>
+        <span className="text-fg-faint"> ({payload.category})</span>
+      </div>
+    );
+  }
   if (event.type === 'verify') {
     return (
       <Notice color={payload.ok ? C.clear : C.fault} title={payload.ok ? 'Vibe check passed' : 'Vibe check failed — sending back to agent'}>
@@ -1331,6 +1342,7 @@ const LAUNCH_MODES: {
   { surface: 'swarm', icon: 'swarm', name: 'Swarm', tag: 'A fleet', desc: 'One brief becomes a whole roster, working in parallel.', key: '2' },
   { surface: 'terminals', icon: 'terminal', name: 'Terminals', tag: 'A grid', desc: 'Command a grid of CLI agents side by side.', key: '3' },
   { surface: 'bridge', icon: 'voice', name: 'Bridge', tag: 'By voice', desc: 'Talk. Your whole fleet listens and acts.', key: '4' },
+  { surface: 'memory', icon: 'memory', name: 'Memory', tag: 'A graph', desc: 'A living knowledge graph agents read and grow.', key: '5' },
 ];
 
 function Launcher({ projectName, onPick }: { projectName: string; onPick: (s: Surface) => void }) {
@@ -1378,19 +1390,6 @@ function Launcher({ projectName, onPick }: { projectName: string; onPick: (s: Su
               </span>
             </button>
           ))}
-          <button
-            disabled
-            className="w-full text-left flex items-center gap-4 bg-panel/40 border border-line rounded-[3px] px-4 py-3 opacity-40"
-          >
-            <span className="text-fg-faint text-[18px] shrink-0">
-              <Icon name="memory" />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="font-display font-semibold text-fg-dim">Memory</span>
-              <span className="block text-xs text-fg-faint mt-0.5">A living knowledge graph of the project. Coming soon.</span>
-            </span>
-            <span className="font-mono text-[10px] text-fg-faint border border-line rounded-[2px] px-1.5 py-0.5 shrink-0">soon</span>
-          </button>
         </div>
       </div>
     </div>
@@ -2431,6 +2430,430 @@ function BridgeVoice({
               <Icon name="send" />
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Memory — a project knowledge graph agents read and grow. Markdown notes linked
+// by [[wikilinks]], laid out with a small force simulation.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const MEM_COLOR: Record<string, string> = {
+  architecture: 'var(--color-brass)',
+  decisions: 'var(--color-signal-running)',
+  bugs: 'var(--color-signal-failed)',
+  reference: 'var(--color-signal-backlog)',
+};
+const memColor = (c: string) => MEM_COLOR[c] ?? 'var(--color-fg-dim)';
+
+/** Fruchterman–Reingold-ish layout, run to convergence once per graph change,
+ *  then normalised into a padded box. Deterministic seed → stable positions. */
+function forceLayout(
+  memories: Memory[],
+  links: { source: string; target: string }[]
+): Map<string, { x: number; y: number }> {
+  const n = memories.length;
+  const out = new Map<string, { x: number; y: number }>();
+  if (n === 0) return out;
+  if (n === 1) {
+    out.set(memories[0].name, { x: 50, y: 50 });
+    return out;
+  }
+  const idx = new Map(memories.map((m, i) => [m.name, i]));
+  const pos = memories.map((_, i) => ({
+    x: 50 + 30 * Math.cos((2 * Math.PI * i) / n),
+    y: 50 + 30 * Math.sin((2 * Math.PI * i) / n),
+  }));
+  const edges = links
+    .map((l) => [idx.get(l.source), idx.get(l.target)] as [number | undefined, number | undefined])
+    .filter(([a, b]) => a != null && b != null) as [number, number][];
+  const k = 22;
+  const iters = 300;
+  for (let it = 0; it < iters; it++) {
+    const disp = pos.map(() => ({ x: 0, y: 0 }));
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = pos[i].x - pos[j].x;
+        let dy = pos[i].y - pos[j].y;
+        const d = Math.hypot(dx, dy) || 0.01;
+        const f = (k * k) / d;
+        dx /= d;
+        dy /= d;
+        disp[i].x += dx * f;
+        disp[i].y += dy * f;
+        disp[j].x -= dx * f;
+        disp[j].y -= dy * f;
+      }
+    }
+    for (const [a, b] of edges) {
+      let dx = pos[a].x - pos[b].x;
+      let dy = pos[a].y - pos[b].y;
+      const d = Math.hypot(dx, dy) || 0.01;
+      const f = (d * d) / k;
+      dx /= d;
+      dy /= d;
+      disp[a].x -= dx * f;
+      disp[a].y -= dy * f;
+      disp[b].x += dx * f;
+      disp[b].y += dy * f;
+    }
+    const temp = 3 * (1 - it / iters);
+    for (let i = 0; i < n; i++) {
+      const d = Math.hypot(disp[i].x, disp[i].y) || 0.01;
+      const m = Math.min(d, temp);
+      pos[i].x += (disp[i].x / d) * m + (50 - pos[i].x) * 0.008;
+      pos[i].y += (disp[i].y / d) * m + (50 - pos[i].y) * 0.008;
+    }
+  }
+  const xs = pos.map((p) => p.x);
+  const ys = pos.map((p) => p.y);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const sx = maxX - minX || 1;
+  const sy = maxY - minY || 1;
+  memories.forEach((m, i) => out.set(m.name, { x: 9 + ((pos[i].x - minX) / sx) * 82, y: 11 + ((pos[i].y - minY) / sy) * 78 }));
+  return out;
+}
+
+function MemorySurface({ onHome }: { onHome: () => void }) {
+  const [graph, setGraph] = useState<MemoryGraph>({ memories: [], links: [], orphans: [] });
+  const [selected, setSelected] = useState<string | null>(null);
+  const [q, setQ] = useState('');
+  const [editing, setEditing] = useState<Memory | 'new' | null>(null);
+
+  const load = useCallback(() => {
+    api<MemoryGraph>('/api/memory')
+      .then(setGraph)
+      .catch(() => {});
+  }, []);
+  useEffect(() => load(), [load]);
+  useEffect(() => {
+    const ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.type === 'memory_update') load();
+    };
+    return () => ws.close();
+  }, [load]);
+
+  const layout = useMemo(() => forceLayout(graph.memories, graph.links), [graph]);
+  const sel = graph.memories.find((m) => m.name === selected) ?? null;
+  const outgoing = sel ? sel.links.filter((t) => graph.memories.some((m) => m.name === t)) : [];
+  const backlinks = sel ? graph.links.filter((l) => l.target === sel.name).map((l) => l.source) : [];
+  const neighbours = new Set<string>([...outgoing, ...backlinks, ...(sel ? [sel.name] : [])]);
+
+  const byCategory = useMemo(() => {
+    const filtered = graph.memories.filter(
+      (m) => !q.trim() || (m.title + ' ' + m.summary + ' ' + m.category).toLowerCase().includes(q.toLowerCase())
+    );
+    const groups = new Map<string, Memory[]>();
+    for (const m of filtered) {
+      if (!groups.has(m.category)) groups.set(m.category, []);
+      groups.get(m.category)!.push(m);
+    }
+    return groups;
+  }, [graph.memories, q]);
+
+  return (
+    <div className="h-screen flex flex-col bg-ink font-sans">
+      <header className="px-6 py-3.5 border-b border-line flex items-center gap-4">
+        <button onClick={onHome} title="Home" className="flex items-center gap-2 hover:opacity-80">
+          <Icon name="waterline" className="text-brass text-[18px] translate-y-0.5" />
+          <span className="font-display font-bold text-[15px] tracking-[0.22em] text-fg">SLIPWAY</span>
+        </button>
+        <span className="font-mono text-[10px] uppercase tracking-[0.2em] text-fg-faint border-l border-line pl-4">Memory</span>
+        <span className="font-mono text-[10px] text-fg-faint">
+          {graph.memories.length} memories · {graph.links.length} links · {graph.orphans.length} orphan
+          {graph.orphans.length !== 1 ? 's' : ''}
+        </span>
+        <button onClick={() => setEditing('new')} className={`${BTN_PRIMARY} ml-auto`}>
+          <Icon name="add" /> Memory
+        </button>
+      </header>
+
+      <div className="flex-1 min-h-0 flex">
+        <aside className="w-64 shrink-0 border-r border-line flex flex-col">
+          <div className="p-2.5 border-b border-line">
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="Search memories…"
+              className={`${FIELD} w-full py-1.5 text-xs`}
+            />
+          </div>
+          <div className="flex-1 overflow-y-auto py-1">
+            {graph.memories.length === 0 && (
+              <p className="text-fg-faint text-xs px-3 pt-4 leading-relaxed">
+                No memories yet. Agents write them as they work, or add one with “+ Memory”.
+              </p>
+            )}
+            {[...byCategory.entries()].map(([cat, mems]) => (
+              <div key={cat} className="mb-1">
+                <p className="px-3 pt-2 pb-1 font-mono text-[9px] uppercase tracking-[0.16em]" style={{ color: memColor(cat) }}>
+                  {cat}
+                </p>
+                {mems.map((m) => (
+                  <button
+                    key={m.name}
+                    onClick={() => setSelected(m.name)}
+                    className={`w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-panel/60 ${selected === m.name ? 'bg-panel' : ''}`}
+                  >
+                    <span className="h-[6px] w-[6px] rounded-full shrink-0" style={{ background: memColor(m.category) }} />
+                    <span className="truncate text-sm text-fg-dim">{m.title}</span>
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </aside>
+
+        <div className="flex-1 min-h-0 relative overflow-hidden">
+          {graph.memories.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center gap-3 text-center px-6">
+              <span className="text-fg-faint text-[40px]">
+                <Icon name="memory" />
+              </span>
+              <p className="text-sm text-fg-dim max-w-sm">
+                Memory that compounds across every agent. Decisions, architecture notes and gotchas recorded here ride along
+                in every future card and swarm.
+              </p>
+            </div>
+          ) : (
+            <>
+              <svg className="absolute inset-0 w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden>
+                {graph.links.map((l, i) => {
+                  const a = layout.get(l.source);
+                  const b = layout.get(l.target);
+                  if (!a || !b) return null;
+                  const active = selected != null && (l.source === selected || l.target === selected);
+                  return (
+                    <line
+                      key={i}
+                      x1={a.x}
+                      y1={a.y}
+                      x2={b.x}
+                      y2={b.y}
+                      stroke={active ? 'var(--color-brass)' : 'var(--color-line-strong)'}
+                      strokeWidth={active ? 1 : 0.6}
+                      strokeOpacity={selected == null ? 0.5 : active ? 0.8 : 0.15}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  );
+                })}
+              </svg>
+              {graph.memories.map((m) => {
+                const p = layout.get(m.name);
+                if (!p) return null;
+                const dim = selected != null && !neighbours.has(m.name);
+                const isSel = selected === m.name;
+                return (
+                  <button
+                    key={m.name}
+                    onClick={() => setSelected(m.name)}
+                    className="absolute flex flex-col items-center gap-1 -translate-x-1/2 -translate-y-1/2 transition-opacity"
+                    style={{ left: `${p.x}%`, top: `${p.y}%`, opacity: dim ? 0.35 : 1 }}
+                  >
+                    <span
+                      className="rounded-full"
+                      style={{
+                        width: isSel ? 20 : 14,
+                        height: isSel ? 20 : 14,
+                        background: `color-mix(in srgb, ${memColor(m.category)} 30%, transparent)`,
+                        border: `1.5px solid ${memColor(m.category)}`,
+                        boxShadow: isSel ? `0 0 0 3px color-mix(in srgb, ${memColor(m.category)} 25%, transparent)` : undefined,
+                      }}
+                    />
+                    <span className={`font-mono text-[10px] whitespace-nowrap ${isSel ? 'text-fg' : 'text-fg-dim'}`}>{m.title}</span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+
+        {sel && (
+          <aside className="w-72 shrink-0 border-l border-line flex flex-col">
+            <div className="p-4 border-b border-line">
+              <div className="flex items-start justify-between gap-2">
+                <h2 className="font-display font-semibold text-fg leading-tight">{sel.title}</h2>
+                <button onClick={() => setSelected(null)} className="text-fg-faint hover:text-fg shrink-0">
+                  <Icon name="close" />
+                </button>
+              </div>
+              <span className="inline-block mt-1.5 font-mono text-[9px] uppercase tracking-[0.16em]" style={{ color: memColor(sel.category) }}>
+                {sel.category}
+              </span>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              <MemoryBody body={sel.body} onLink={(name) => graph.memories.some((m) => m.name === name) && setSelected(name)} />
+              <Connections label="Connections" names={outgoing} memories={graph.memories} onPick={setSelected} />
+              <Connections label="Backlinks" names={backlinks} memories={graph.memories} onPick={setSelected} />
+            </div>
+            <div className="p-3 border-t border-line flex gap-1.5">
+              <button onClick={() => setEditing(sel)} className={`${BTN_SECONDARY} flex-1`}>
+                <Icon name="pencil" /> Edit
+              </button>
+              <button
+                onClick={() => {
+                  if (window.confirm(`Delete memory “${sel.title}”?`)) {
+                    api(`/api/memory/${sel.name}`, { method: 'DELETE' }).then(() => {
+                      setSelected(null);
+                      load();
+                    });
+                  }
+                }}
+                className={`${BTN_SECONDARY} hover:border-signal-failed hover:text-signal-failed`}
+              >
+                <Icon name="trash" />
+              </button>
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {editing && (
+        <MemoryEditor
+          memory={editing === 'new' ? null : editing}
+          onClose={() => setEditing(null)}
+          onSaved={(name) => {
+            setEditing(null);
+            setSelected(name);
+            load();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Render a memory body, turning [[wikilinks]] into clickable jumps. */
+function MemoryBody({ body, onLink }: { body: string; onLink: (name: string) => void }) {
+  const parts = body.split(/(\[\[[^\]]+\]\])/g);
+  return (
+    <p className="text-sm text-fg-dim leading-relaxed whitespace-pre-wrap">
+      {parts.map((part, i) => {
+        const m = part.match(/^\[\[([^\]]+)\]\]$/);
+        if (!m) return <span key={i}>{part}</span>;
+        const slug = m[1].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+        return (
+          <button key={i} onClick={() => onLink(slug)} className="text-brass hover:underline">
+            {m[1]}
+          </button>
+        );
+      })}
+    </p>
+  );
+}
+
+function Connections({
+  label,
+  names,
+  memories,
+  onPick,
+}: {
+  label: string;
+  names: string[];
+  memories: Memory[];
+  onPick: (name: string) => void;
+}) {
+  if (names.length === 0) return null;
+  return (
+    <div>
+      <p className={`${LABEL} mb-1.5`}>{label}</p>
+      <div className="space-y-1">
+        {names.map((n) => {
+          const m = memories.find((x) => x.name === n);
+          return (
+            <button
+              key={n}
+              onClick={() => onPick(n)}
+              className="w-full text-left flex items-center gap-2 text-sm text-fg-dim hover:text-fg"
+            >
+              <span className="h-[6px] w-[6px] rounded-full shrink-0" style={{ background: memColor(m?.category ?? 'reference') }} />
+              <span className="truncate">{m?.title ?? n}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function MemoryEditor({
+  memory,
+  onClose,
+  onSaved,
+}: {
+  memory: Memory | null;
+  onClose: () => void;
+  onSaved: (name: string) => void;
+}) {
+  const [title, setTitle] = useState(memory?.title ?? '');
+  const [category, setCategory] = useState(memory?.category ?? 'architecture');
+  const [body, setBody] = useState(memory?.body ?? '');
+  const [busy, setBusy] = useState(false);
+  const cats = ['architecture', 'decisions', 'bugs', 'reference'];
+
+  const save = async () => {
+    if (!title.trim() || !body.trim() || busy) return;
+    setBusy(true);
+    try {
+      const mem = memory
+        ? await api<Memory>(`/api/memory/${memory.name}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ title, category, body }),
+          })
+        : await api<Memory>('/api/memory', { method: 'POST', body: JSON.stringify({ title, category, body }) });
+      onSaved(mem.name);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="absolute inset-0 z-30 bg-ink/80 flex items-center justify-center p-6" onClick={onClose}>
+      <div className="w-full max-w-lg bg-panel border border-line rounded-[3px] shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="px-5 py-3.5 border-b border-line flex items-center gap-2">
+          <Icon name="memory" className="text-brass" />
+          <span className="font-display font-semibold text-fg">{memory ? 'Edit memory' : 'New memory'}</span>
+        </div>
+        <div className="p-5 space-y-3">
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" autoFocus className={`${FIELD} w-full`} />
+          <div className="flex gap-1.5">
+            {cats.map((c) => (
+              <button
+                key={c}
+                onClick={() => setCategory(c)}
+                className={`font-mono text-[10px] uppercase tracking-[0.14em] px-2 py-1 rounded-[2px] border ${
+                  category === c ? 'text-ink' : 'text-fg-faint border-line hover:border-line-strong'
+                }`}
+                style={category === c ? { background: memColor(c), borderColor: memColor(c) } : undefined}
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+          <textarea
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            rows={6}
+            placeholder="The fact, in a sentence or two. Link related notes with [[their-title]]."
+            className={`${FIELD} w-full resize-none`}
+          />
+        </div>
+        <div className="px-5 py-3.5 border-t border-line flex items-center justify-between">
+          <button onClick={onClose} className={BTN_QUIET}>
+            Cancel
+          </button>
+          <button onClick={save} disabled={busy || !title.trim() || !body.trim()} className={BTN_PRIMARY}>
+            {busy ? 'Saving…' : 'Save memory'}
+          </button>
         </div>
       </div>
     </div>

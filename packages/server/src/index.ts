@@ -18,6 +18,7 @@ import { detectRunInfo } from './runinfo.js';
 import { openTerminal } from './terminal.js';
 import { detectTools, startPty } from './pty.js';
 import type { IPty } from 'node-pty';
+import { getMemory, writeMemory, deleteMemory, memoryGraph } from './memory.js';
 import { readFileSync, existsSync as fsExistsSync } from 'node:fs';
 
 export interface ServerOptions {
@@ -190,6 +191,50 @@ export async function startServer(
 
   // Which coding CLIs are installed — the terminal grid disables the rest.
   app.get('/api/tools', async () => detectTools());
+
+  // Project memory — a shared knowledge graph agents read and write.
+  app.get('/api/memory', async () => memoryGraph(projectDir));
+
+  app.get<{ Params: { name: string } }>('/api/memory/:name', async (req, reply) => {
+    const mem = getMemory(projectDir, req.params.name);
+    if (!mem) return reply.code(404).send({ error: 'memory not found' });
+    return mem;
+  });
+
+  app.post<{ Body: { title?: string; category?: string; body?: string; name?: string } }>(
+    '/api/memory',
+    async (req, reply) => {
+      const { title, category, body, name } = req.body ?? {};
+      if (!title?.trim() || !body?.trim()) return reply.code(400).send({ error: 'title and body are required' });
+      const mem = writeMemory(projectDir, { title, category, body, name });
+      hub.broadcast('memory_update', { name: mem.name });
+      return mem;
+    }
+  );
+
+  app.patch<{ Params: { name: string }; Body: { title?: string; category?: string; body?: string } }>(
+    '/api/memory/:name',
+    async (req, reply) => {
+      const existing = getMemory(projectDir, req.params.name);
+      if (!existing) return reply.code(404).send({ error: 'memory not found' });
+      const { title, category, body } = req.body ?? {};
+      const mem = writeMemory(projectDir, {
+        name: existing.name,
+        title: title?.trim() || existing.title,
+        category: category || existing.category,
+        body: body ?? existing.body,
+      });
+      hub.broadcast('memory_update', { name: mem.name });
+      return mem;
+    }
+  );
+
+  app.delete<{ Params: { name: string } }>('/api/memory/:name', async (req, reply) => {
+    const ok = deleteMemory(projectDir, req.params.name);
+    if (!ok) return reply.code(404).send({ error: 'memory not found' });
+    hub.broadcast('memory_update', { name: req.params.name, removed: true });
+    return { ok: true };
+  });
 
   // Preview proxy (started after listen, once the real port is known): mirrors
   // the project's dev server with the Lens overlay injected. Configured via
